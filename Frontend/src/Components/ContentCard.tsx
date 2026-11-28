@@ -17,6 +17,7 @@ import {
   Copy,
   Bookmark,
   ExternalLink,
+  Skull,
 } from 'lucide-react';
 import { Link, Check } from 'lucide';
 import { MorphIcon } from 'morphicons/react';
@@ -24,7 +25,19 @@ import { useAiHighlights } from '../Context/AiHighlightsContext';
 import { useCompression } from '../Context/CompressionContext';
 import { useContentMigration } from '../Context/ContentMigrationContext';
 import Button from './Button';
+import MatchTooltip from './MatchTooltip';
+import GameIcon from './GameIcon';
 import { useDeleteConfirmation } from '../Hooks/useDeleteConfirmation';
+import { formatCreatedAt, formatFileSize, getKillDeathCount } from '../Utils/ContentFormat';
+import { getIconMapping } from '../Utils/BookmarkIcons';
+import { getLiveThumbnail } from '../Utils/LiveThumbnails';
+import {
+  getMatchRecord,
+  formatMatchStat,
+  getMatchImage,
+  matchResultBgClass,
+  matchResultTextClass,
+} from '../Utils/MatchUtils';
 
 type VideoType = 'Session' | 'Buffer' | 'Clip' | 'Highlight';
 
@@ -53,7 +66,12 @@ interface VideoCardProps {
   isSelected?: boolean; // Whether this card is selected in multi-select mode
   isSelectionMode?: boolean; // Whether multi-select mode is active
   isHighlighted?: boolean; // Briefly pulse the card to draw attention (e.g. after import)
+  gameIcon?: { src: string | null; kind: 'game' | 'display' | 'import' }; // Shown before the title
 }
+
+// Same fill and border as the button's hover state, so it doesn't change size while the menu is open
+const OPEN_MENU_BUTTON_CLASS =
+  'bg-white/10 [--btn-border:color-mix(in_oklab,var(--color-base-200),#000_7%)] [--btn-border-style:solid]';
 
 export default function ContentCard({
   content,
@@ -63,6 +81,7 @@ export default function ContentCard({
   isSelected = false,
   isSelectionMode = false,
   isHighlighted = false,
+  gameIcon,
 }: VideoCardProps) {
   const { enableAi, showNewBadgeOnVideos, airplaneMode } = useSettings();
   const { cacheFolder, content: allContent } = useAppState();
@@ -124,6 +143,8 @@ export default function ContentCard({
     hasSeededKnownContent && content != null && !knownContentKeys.has(thumbnailKey);
 
   // Existing content starts "loaded" (instant); only newly appeared content crossfades from the shimmer.
+  // A session saved from the live card shows the live frame until its own thumbnail is ready
+  const liveThumbnail = content?.filePath ? getLiveThumbnail(content.filePath) : undefined;
   const [thumbnailLoaded, setThumbnailLoaded] = useState(
     () => !isNewContent || loadedThumbnailKeys.has(thumbnailKey),
   );
@@ -213,7 +234,7 @@ export default function ContentCard({
         {type !== 'Highlight' && (
           <>
             {/* Mirrors the loaded card's figure/body exactly so the skeleton is the same height. */}
-            <figure className="relative aspect-video border border-b-0 border-[#49515b] [background:linear-gradient(#000,#000)_padding-box,linear-gradient(#49515b,#49515b)_border-box]">
+            <figure className="relative aspect-video box-content border border-b-0 border-[#49515b] [background:linear-gradient(#000,#000)_padding-box,linear-gradient(#49515b,#49515b)_border-box]">
               <div className="skeleton w-full h-full rounded-none bg-base-200/75"></div>
             </figure>
             <div className="card-body gap-1 pt-2 border border-t-0 border-[#49515b] rounded-b-[inherit]">
@@ -253,10 +274,10 @@ export default function ContentCard({
       if (hours > 0) {
         return `${hours}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
       } else {
-        return `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
+        return `${minutes}:${seconds.toString().padStart(2, '0')}`;
       }
     } catch {
-      return '00:00'; // Fallback for invalid duration
+      return '0:00'; // Fallback for invalid duration
     }
   };
 
@@ -264,6 +285,26 @@ export default function ContentCard({
   const formattedDuration = formatDuration(content!.duration);
   const manualBookmarkCount =
     content?.bookmarks?.filter((b) => b.type === BookmarkType.Manual).length ?? 0;
+  const matches = content?.matches ?? [];
+  const singleMatch = matches.length === 1 ? matches[0] : null;
+  const singleMatchImage = singleMatch ? getMatchImage(content?.igdbId, singleMatch) : undefined;
+  const singleMatchScore = singleMatch ? formatMatchStat(singleMatch) : '';
+  const singleMatchHasTeamScore = singleMatch?.score != null && singleMatch?.opponentScore != null;
+  // A map picture sits above the result and a character avatar inline; the name only shows when nothing else does
+  const singleMatchMapPicture =
+    singleMatchImage && !singleMatchImage.square ? singleMatchImage : undefined;
+  const singleMatchAvatar = singleMatchImage?.square ? singleMatchImage : undefined;
+  const singleMatchName =
+    singleMatchImage || singleMatch?.result || singleMatchScore
+      ? undefined
+      : (singleMatch?.map ?? singleMatch?.character);
+  const singleMatchHasRow =
+    !!singleMatchAvatar || !!singleMatch?.result || !!singleMatchScore || !!singleMatchName;
+  const matchRecord = getMatchRecord(matches);
+  const killDeath = getKillDeathCount(content!);
+  const bookmarkIcons = getIconMapping(content?.igdbId);
+  const KillIcon = bookmarkIcons.Kill;
+  const GoalIcon = bookmarkIcons.Goal;
 
   // Check if content was created within the last hour and hasn't been viewed yet
   const isRecent = useMemo((): boolean => {
@@ -556,16 +597,24 @@ export default function ContentCard({
       onContextMenu={openContextMenu}
     >
       {/* Draws its own border over a border-colored underlay so the rounded thumbnail corners have no dark seam. */}
-      <figure className="relative aspect-video border border-b-0 border-[#49515b] [background:linear-gradient(#000,#000)_padding-box,linear-gradient(#49515b,#49515b)_border-box]">
+      <figure className="relative aspect-video box-content border border-b-0 border-[#49515b] [background:linear-gradient(#000,#000)_padding-box,linear-gradient(#49515b,#49515b)_border-box]">
         {/* Shimmer crossfades out as the image fades in, so the figure never flashes black. */}
         <div
-          className={`absolute inset-0 rounded-none bg-base-200/75 transition-opacity duration-200 ${thumbnailLoaded ? 'opacity-0' : 'skeleton opacity-100'}`}
+          className={`absolute inset-0 rounded-none bg-base-200/75 transition-opacity duration-200 ${thumbnailLoaded || liveThumbnail ? 'opacity-0' : 'skeleton opacity-100'}`}
         ></div>
+        {liveThumbnail && !thumbnailLoaded && (
+          <img
+            src={liveThumbnail}
+            alt=""
+            className="absolute inset-0 w-full h-full object-contain select-none"
+            draggable={false}
+          />
+        )}
         <img
           ref={thumbnailRef}
           src={thumbnailPath}
           alt={'thumbnail'}
-          className={`w-full h-full object-contain select-none transition-opacity duration-200 ${thumbnailLoaded ? 'opacity-100' : 'opacity-0'}`}
+          className={`w-full h-full object-contain select-none ${liveThumbnail ? '' : 'transition-opacity duration-200'} ${thumbnailLoaded ? 'opacity-100' : 'opacity-0'}`}
           loading="lazy"
           width={1600}
           height={900}
@@ -576,6 +625,82 @@ export default function ContentCard({
         <span className="absolute bottom-2 right-2 bg-black/75 text-white text-xs px-2 py-1 rounded">
           {formattedDuration}
         </span>
+        {singleMatch && (!!singleMatchMapPicture || singleMatchHasRow) && (
+          <MatchTooltip
+            match={singleMatch}
+            image={singleMatchImage}
+            className={`absolute bottom-2 left-2 flex ${singleMatchAvatar ? 'flex-row' : 'flex-col'} max-w-[calc(100%-6rem)] overflow-hidden bg-black/75 text-white text-[13px] leading-4 rounded-[7px] border border-[#49515b]`}
+          >
+            {singleMatchAvatar && (
+              <img
+                src={singleMatchAvatar.src}
+                alt=""
+                className="size-[26px] shrink-0 object-cover"
+                draggable={false}
+              />
+            )}
+            {singleMatchMapPicture && (
+              <img
+                src={singleMatchMapPicture.src}
+                alt=""
+                className="w-20 min-w-full aspect-video shrink-0 object-cover"
+                draggable={false}
+              />
+            )}
+            {singleMatchMapPicture && singleMatch.result && (
+              <div className={`h-0.5 shrink-0 ${matchResultBgClass[singleMatch.result]}`} />
+            )}
+            {singleMatchHasRow && (
+              <div
+                className={`flex gap-1.5 min-w-0 px-1.5 py-1 ${singleMatchAvatar ? 'items-center' : 'items-baseline justify-center'}`}
+              >
+                {singleMatch.result && !singleMatchScore && (
+                  <span
+                    className={`shrink-0 font-bold uppercase tracking-wide ${matchResultTextClass[singleMatch.result]}`}
+                  >
+                    {singleMatch.result}
+                  </span>
+                )}
+                {singleMatchHasTeamScore ? (
+                  <span className="shrink-0 font-bold tabular-nums">
+                    <span
+                      className={singleMatch.result ? matchResultTextClass[singleMatch.result] : ''}
+                    >
+                      {singleMatch.score}
+                    </span>
+                    <span className="text-gray-400">
+                      <span className="px-0.5">-</span>
+                      {singleMatch.opponentScore}
+                    </span>
+                  </span>
+                ) : (
+                  singleMatchScore && (
+                    <span className="shrink-0 font-bold tabular-nums">{singleMatchScore}</span>
+                  )
+                )}
+                {singleMatchName && (
+                  <span className="truncate text-gray-300">{singleMatchName}</span>
+                )}
+              </div>
+            )}
+            {!singleMatchMapPicture && singleMatch.result && (
+              <div
+                className={`h-0.5 shrink-0 ${singleMatchAvatar ? 'absolute inset-x-0 bottom-0' : ''} ${matchResultBgClass[singleMatch.result]}`}
+              />
+            )}
+          </MatchTooltip>
+        )}
+        {matches.length > 1 && (
+          <span className="absolute bottom-2 left-2 flex items-baseline gap-1.5 max-w-[calc(100%-6rem)] bg-black/75 text-white text-xs px-2 py-1 rounded">
+            {matchRecord.length > 0
+              ? matchRecord.map(({ result, text }) => (
+                  <span key={result} className={`font-bold ${matchResultTextClass[result]}`}>
+                    {text}
+                  </span>
+                ))
+              : `${matches.length} matches`}
+          </span>
+        )}
         {manualBookmarkCount > 0 && (
           <span className="absolute top-2 right-2 bg-black/75 text-yellow-400 text-xs px-2 py-1 rounded">
             <Bookmark size={12} fill="currentColor" className="inline align-middle mr-1" />
@@ -631,31 +756,34 @@ export default function ContentCard({
 
       <div className="card-body gap-1 pt-2 border border-t-0 border-[#49515b] rounded-b-[inherit]">
         <div className="flex justify-between items-center">
-          {isRenaming ? (
-            <input
-              ref={renameInputRef}
-              type="text"
-              value={renameValue}
-              onChange={(e) => setRenameValue(e.target.value)}
-              onBlur={commitRename}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  commitRename();
-                } else if (e.key === 'Escape') {
-                  e.preventDefault();
-                  setIsRenaming(false);
-                }
-              }}
-              onClick={(e) => e.stopPropagation()}
-              className="card-title !block truncate bg-transparent outline-none w-full"
-              placeholder={content!.game || 'Untitled'}
-            />
-          ) : (
-            <h2 className="card-title !block truncate">
-              {content!.title || content!.game || 'Untitled'}
-            </h2>
-          )}
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            {gameIcon && <GameIcon src={gameIcon.src} kind={gameIcon.kind} />}
+            {isRenaming ? (
+              <input
+                ref={renameInputRef}
+                type="text"
+                value={renameValue}
+                onChange={(e) => setRenameValue(e.target.value)}
+                onBlur={commitRename}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitRename();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setIsRenaming(false);
+                  }
+                }}
+                onClick={(e) => e.stopPropagation()}
+                className="card-title !block truncate bg-transparent outline-none w-full min-w-0"
+                placeholder={content!.game || 'Untitled'}
+              />
+            ) : (
+              <h2 className="card-title !block truncate min-w-0">
+                {content!.title || content!.game || 'Untitled'}
+              </h2>
+            )}
+          </div>
           <div
             ref={dropdownRef}
             className={`dropdown dropdown-end ${isBusy ? 'pointer-events-none opacity-50' : ''}`}
@@ -686,7 +814,7 @@ export default function ContentCard({
             <label
               ref={dropdownTriggerRef}
               tabIndex={isBusy ? -1 : 0}
-              className="btn btn-ghost btn-sm btn-circle hover:bg-white/10 active:bg-white/10"
+              className={`btn btn-ghost btn-sm btn-circle hover:bg-white/10 active:bg-white/10 ${isDropdownOpen ? OPEN_MENU_BUTTON_CLASS : ''}`}
             >
               <Ellipsis size={24} />
             </label>
@@ -699,8 +827,57 @@ export default function ContentCard({
           </div>
         </div>
         <div className="text-sm text-gray-200 flex items-center justify-between w-full">
-          <span>
-            {content!.fileSize} &bull; {new Date(content!.createdAt).toLocaleDateString()}
+          <span className="flex items-center gap-x-2.5 min-w-0 whitespace-nowrap">
+            <span>{formatCreatedAt(content!.createdAt)}</span>
+            {killDeath && (
+              <>
+                <span className="w-px h-3.5 shrink-0 bg-gray-500" aria-hidden="true" />
+                {/* Icons sit up to center on the digits rather than the line box; the skull more for its heavy top */}
+                <span className="flex items-center gap-2.5 tabular-nums">
+                  {killDeath.kills > 0 && (
+                    <span
+                      className="inline-flex items-center gap-1"
+                      aria-label={`${killDeath.kills} kills`}
+                    >
+                      <KillIcon
+                        size={14}
+                        strokeWidth={2.25}
+                        className="text-gray-400 -translate-y-px -mr-px"
+                      />
+                      {killDeath.kills}
+                    </span>
+                  )}
+                  {killDeath.showDeaths && (
+                    <span
+                      className="inline-flex items-center gap-1"
+                      aria-label={`${killDeath.deaths} deaths`}
+                    >
+                      <Skull
+                        size={14}
+                        strokeWidth={2.25}
+                        className="text-gray-400 -translate-y-[1.5px] -mr-0.5"
+                      />
+                      {killDeath.deaths}
+                    </span>
+                  )}
+                  {killDeath.goals > 0 && (
+                    <span
+                      className="inline-flex items-center gap-1"
+                      aria-label={`${killDeath.goals} goals`}
+                    >
+                      <GoalIcon
+                        size={14}
+                        strokeWidth={2.25}
+                        className="text-gray-400 -translate-y-px"
+                      />
+                      {killDeath.goals}
+                    </span>
+                  )}
+                </span>
+              </>
+            )}
+            <span className="w-px h-3.5 shrink-0 bg-gray-500" aria-hidden="true" />
+            <span className="text-gray-400 truncate">{formatFileSize(content!)}</span>
           </span>
           {!airplaneMode && uploadUrl && (
             <div className="flex absolute right-3 gap-0 pr-[0.3875rem]">

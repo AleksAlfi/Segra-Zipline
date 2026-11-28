@@ -376,22 +376,6 @@ export default function StorageSettingsSection({
             </div>
           </div>
         </label>
-        <label className="flex items-center gap-3 cursor-pointer p-3 bg-base-200 rounded-lg border border-base-400">
-          <input
-            type="checkbox"
-            name="discardSessionsWithoutBookmarks"
-            checked={settings.discardSessionsWithoutBookmarks}
-            onChange={(e) => updateSettings({ discardSessionsWithoutBookmarks: e.target.checked })}
-            className="checkbox checkbox-primary checkbox-sm"
-          />
-          <div>
-            <div className="font-semibold">Discard Sessions Without Bookmarks</div>
-            <div className="text-sm opacity-70 mt-0.5">
-              Deletes a session recording when it ends unless you added a bookmark with the hotkey.
-              Kills and other automatic bookmarks don&apos;t count.
-            </div>
-          </div>
-        </label>
       </div>
 
       {/* Migrate content stored outside the recording path */}

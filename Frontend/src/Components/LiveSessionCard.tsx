@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react';
 import { Recording } from '../Models/types';
 import { sendMessageToBackend } from '../Utils/MessageUtils';
-
-// One frame per recording, kept across remounts so it is only generated once
-const thumbnailCache = new Map<string, string>();
+import { formatCreatedAt } from '../Utils/ContentFormat';
+import { gameIconSource } from '../Utils/GameIconSource';
+import { useAppState } from '../Context/AppStateContext';
+import { useSettings } from '../Context/SettingsContext';
+import GameIcon from './GameIcon';
+import { getLiveThumbnail, setLiveThumbnail } from '../Utils/LiveThumbnails';
 
 // True when no pixel is brighter than near-black, checked on a downscaled copy
 const isFullyBlack = async (blob: Blob) => {
@@ -33,16 +36,30 @@ export default function LiveSessionCard({
   const startMs = new Date(recording.startTime).getTime();
   const filePath = recording.filePath;
   const [thumbnailUrl, setThumbnailUrl] = useState(() =>
-    filePath ? thumbnailCache.get(filePath) : undefined,
+    filePath ? getLiveThumbnail(filePath) : undefined,
   );
   const [thumbnailLoaded, setThumbnailLoaded] = useState(() => !!thumbnailUrl);
   const [opening, setOpening] = useState(false);
+  const { gameList } = useAppState();
+  const { games: gameSettings, airplaneMode } = useSettings();
+  const iconSrc = gameIconSource(recording.game, undefined, gameList, gameSettings, airplaneMode);
+  // Opening usually takes well under a second, so the overlay only shows when it takes longer
+  const [showOpening, setShowOpening] = useState(false);
+  useEffect(() => {
+    if (!opening) {
+      setShowOpening(false);
+      return;
+    }
+    const timer = setTimeout(() => setShowOpening(true), 300);
+    return () => clearTimeout(timer);
+  }, [opening]);
 
   // Retried only until the file has enough data to read
   useEffect(() => {
     if (thumbnailUrl || !filePath) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout>;
+    let failures = 0;
     const attempt = async () => {
       const time = Math.max(0, Math.floor((Date.now() - startMs) / 1000 - 1));
       try {
@@ -54,10 +71,12 @@ export default function LiveSessionCard({
         if (await isFullyBlack(blob)) throw new Error('Black frame');
         if (cancelled) return;
         const objectUrl = URL.createObjectURL(blob);
-        thumbnailCache.set(filePath, objectUrl);
+        setLiveThumbnail(filePath, objectUrl);
         setThumbnailUrl(objectUrl);
       } catch {
-        if (!cancelled) timer = setTimeout(attempt, 1000);
+        // Each try runs ffmpeg on the recording, so a long black loading screen is retried every 15 s
+        failures++;
+        if (!cancelled) timer = setTimeout(attempt, failures < 10 ? 1000 : 15000);
       }
     };
     // OBS writes the first readable fragment about one keyframe interval (1 s) in
@@ -81,9 +100,9 @@ export default function LiveSessionCard({
 
   return (
     <div
-      className={`card card-compact bg-base-300 text-gray-300 w-full ${opening || isFinishing ? 'cursor-default' : 'cursor-pointer'}`}
+      className={`card card-compact bg-base-300 text-gray-300 w-full ${opening ? 'cursor-default' : 'cursor-pointer'}`}
       onClick={() => {
-        if (opening || isFinishing) return;
+        if (opening) return;
         setOpening(true);
         sendMessageToBackend('OpenRecordingSnapshot');
       }}
@@ -109,24 +128,28 @@ export default function LiveSessionCard({
             REC
           </span>
         )}
-        {(opening || isFinishing) && (
+        {showOpening && (
           <div className="absolute inset-0 bg-black/70 flex items-center justify-center gap-2 text-sm text-white">
             <span className="loading loading-spinner loading-xs" />
-            {isFinishing ? 'Finishing...' : 'Opening...'}
+            Opening...
           </div>
         )}
       </figure>
 
       <div className="card-body gap-1 pt-2 border border-t-0 border-[#49515b] rounded-b-[inherit]">
         <div className="flex justify-between items-center">
-          <h2 className="card-title !block truncate">{recording.game}</h2>
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <GameIcon
+              src={iconSrc}
+              kind={recording.game === 'Manual Recording' ? 'display' : 'game'}
+            />
+            <h2 className="card-title !block truncate min-w-0">{recording.game}</h2>
+          </div>
           {/* Same size as the menu button on other cards so the rows line up */}
           <span className="btn btn-ghost btn-sm btn-circle invisible" aria-hidden="true" />
         </div>
         <div className="text-sm text-gray-200">
-          Started{' '}
-          {new Date(startMs).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}{' '}
-          &bull; {new Date(startMs).toLocaleDateString()}
+          {formatCreatedAt(new Date(startMs).toISOString())}
         </div>
       </div>
     </div>

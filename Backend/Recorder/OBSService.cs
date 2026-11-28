@@ -54,6 +54,9 @@ namespace Segra.Backend.Recorder
 
         private static RecordingOutput? _output;
         private static ReplayBuffer? _bufferOutput;
+        // Set when the session output can start a new file mid-recording (see SplitRecordingFile)
+        private static volatile bool _canSplitRecording;
+        private static SignalConnection? _fileChangedConnection;
 
         // Set while the always-on display buffer owns the outputs; holds what its saves are tagged with.
         // The key is the configuration it was last started with (see SyncAlwaysOnBuffer).
@@ -822,6 +825,7 @@ namespace Segra.Backend.Recorder
                 _ = CreateDeviceLossProbeAsync();
 #endif
                 _ = GameDetectionService.StartAsync();
+                BackgroundWork.ScheduleMemoryRelease();
             }
             catch (Exception ex)
             {
@@ -1220,6 +1224,7 @@ namespace Segra.Backend.Recorder
             // below have passed, so a blocked start attempt can never clobber an active recording's settings.
             EffectiveRecordingSettings eff = GameSettingsService.Resolve(exePath);
             var startSettings = alwaysOn ? null : MessageService.GetRecordingStartSettings();
+            bool splitIntoMatches = Settings.Instance.SplitSessionsIntoMatches;
             if (alwaysOn)
                 eff.RecordingMode = RecordingMode.Buffer;
 
@@ -1360,13 +1365,16 @@ namespace Segra.Backend.Recorder
             {
                 // Layers, bottom to top: display capture, window capture, game capture
                 AddMonitorCapture();
-                _captureWindowSpec = $"*:*:{fileName}";
+                // A launcher's game exe can start before the sources exist, so take the latest one
+                string? preRecordingExe = AppState.Instance.PreRecording?.Exe;
+                string captureFileName = string.IsNullOrEmpty(preRecordingExe) ? fileName : Path.GetFileName(preRecordingExe);
+                _captureWindowSpec = $"*:*:{captureFileName}";
                 AddWindowCapture(_captureWindowSpec);
 
                 // The game hook serves one app per game, so leave it to OBS Studio while it streams or records
                 if (ObsStudioOutput.IsStreamingOrRecording())
                     Log.Information("OBS Studio is streaming or recording, skipping game capture");
-                else if (IsGameHookTaken(fileName))
+                else if (IsGameHookTaken(captureFileName))
                     Log.Information("Another app has the game hook, skipping game capture");
                 else
                     AddGameCapture(_captureWindowSpec, withHookTimeout: true);
@@ -1880,6 +1888,15 @@ namespace Segra.Backend.Recorder
 
             WebcamLayer? webcamLayer = CreateWebcamOutputs(_bufferOutput != null, _output != null, videoOutputPath, eff);
 
+            // Integrations can then end the file at a match end, so saving the matches needs no copying.
+            // The webcam file would need the same cuts, so sessions with a webcam are cut afterwards instead.
+            if (_output != null && webcamLayer == null && splitIntoMatches)
+            {
+                _output.Update(s => s.Set("split_file", true));
+                _fileChangedConnection = _output.ConnectSignal(OutputSignal.FileChanged, OnRecordingFileChanged);
+                _canSplitRecording = true;
+            }
+
             // Overwrite the file name with the hooked executable name if using game hook
             fileName = _hookedExecutableFileName ?? fileName;
 
@@ -1906,6 +1923,16 @@ namespace Segra.Backend.Recorder
 
                 // Set the exact start time for session recording (Full Session has bookmarks)
                 startTime = DateTime.Now;
+
+                // Names the files after a split. Set after starting, or the first file would be renamed too.
+                if (_canSplitRecording)
+                {
+                    _output.Update(s => s
+                        .Set("directory", sessionDir)
+                        .Set("format", "%CCYY-%MM-%DD_%hh-%mm-%ss")
+                        .Set("extension", "mp4")
+                        .Set("allow_spaces", false));
+                }
                 _ = Task.Run(() => PlaySound("start"));
                 hasPlayedStartSound = true;
 
@@ -1973,6 +2000,7 @@ namespace Segra.Backend.Recorder
                 AudioTrackNames = actualAudioTrackNames,
                 AudioTrackTypes = actualAudioTrackTypes,
                 StartSettings = startSettings,
+                SplitIntoMatches = splitIntoMatches,
                 Webcam = webcamLayer
             };
             AppState.Instance.PreRecording = null;
@@ -2436,13 +2464,18 @@ namespace Segra.Backend.Recorder
         }
 
         // Runs outside the recorder lock so a new recording can start meanwhile
+        // The stopped session while it is being saved, so its card can still open it
+        internal static Recording? FinishingSession { get; private set; }
+
         private static async Task FinishStoppedRecording(Recording? session, bool discardSession)
         {
             using var work = BackgroundWork.Begin();
             await _finishLock.WaitAsync();
+            FinishingSession = session;
             try
             {
-                string? sessionContentId = null;
+                // Saved sessions with their bookmarks, for auto highlights
+                var savedSessions = new List<MatchSplitService.SplitSession>();
                 if (session != null)
                 {
                     string filePath = session.FilePath!;
@@ -2452,41 +2485,43 @@ namespace Segra.Backend.Recorder
                     if (discardSession && !hasManualBookmarks)
                     {
                         Log.Information("Discarding session recording without manual bookmarks");
-                        try
-                        {
-                            if (File.Exists(filePath))
-                            {
-                                File.Delete(filePath);
-                                Log.Information($"Deleted video file: {filePath}");
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            Log.Warning($"Failed to delete discarded session file: {ex.Message}");
-                        }
-                        ContentService.DeleteWebcamFile(session.Webcam?.FilePath);
+                        await MatchSplitService.DiscardUnsavedFilesAsync(session);
                     }
                     else
                     {
                         // Ensure file is fully written to disk/network before thumbnail generation
-                        await EnsureFileReady(filePath);
+                        // After a split, FilePath is the first file, which is already saved
+                        await EnsureFileReady(session.CurrentFile.Path ?? filePath);
 
                         int? igdbId = !string.IsNullOrEmpty(session.ExePath)
                             ? GameUtils.GetIgdbIdFromExePath(session.ExePath)
                             : null;
                         WebcamLayer? webcam = await FinishWebcamLayer(session.Webcam, session.Webcam?.FilePath, filePath);
-                        sessionContentId = await ContentService.CreateMetadataFile(filePath, Content.ContentType.Session, session.Game, session.Bookmarks, igdbId: igdbId, audioTrackNames: session.AudioTrackNames, audioTrackTypes: session.AudioTrackTypes, gameExePath: session.ExePath, webcam: webcam);
-                        if (sessionContentId == null)
-                            ContentService.DeleteWebcamFile(webcam?.FilePath);
-                        await ContentService.CreateThumbnail(filePath, Content.ContentType.Session, sessionContentId);
-                        // Decoding a long session's audio takes seconds, so it doesn't hold up the finishing state
-                        var waveformWork = BackgroundWork.Begin();
-                        string? waveformId = sessionContentId;
-                        _ = Task.Run(async () =>
+                        // A recording that was split while recording is always saved per file
+                        var matchSessions = session.SplitIntoMatches || session.GetFiles().Count > 1
+                            ? await MatchSplitService.SplitAsync(session, filePath, webcam, igdbId, keepOnlyBookmarked: discardSession)
+                            : null;
+                        if (matchSessions != null)
                         {
-                            using (waveformWork)
-                                await ContentService.CreateWaveformFile(filePath, Content.ContentType.Session, waveformId);
-                        });
+                            savedSessions.AddRange(matchSessions);
+                        }
+                        else
+                        {
+                            string? sessionContentId = await ContentService.CreateMetadataFile(filePath, Content.ContentType.Session, session.Game, session.Bookmarks, igdbId: igdbId, audioTrackNames: session.AudioTrackNames, audioTrackTypes: session.AudioTrackTypes, gameExePath: session.ExePath, webcam: webcam, matches: session.GetMatches());
+                            if (sessionContentId == null)
+                                ContentService.DeleteWebcamFile(webcam?.FilePath);
+                            else
+                                savedSessions.Add(new(sessionContentId, session.Bookmarks));
+                            await ContentService.CreateThumbnail(filePath, Content.ContentType.Session, sessionContentId);
+                            // Decoding a long session's audio takes seconds, so it doesn't hold up the finishing state
+                            var waveformWork = BackgroundWork.Begin();
+                            string? waveformId = sessionContentId;
+                            _ = Task.Run(async () =>
+                            {
+                                using (waveformWork)
+                                    await ContentService.CreateWaveformFile(filePath, Content.ContentType.Session, waveformId);
+                            });
+                        }
 
                         Log.Information($"Recording details:");
                         Log.Information($"Start Time: {session.StartTime}");
@@ -2500,14 +2535,11 @@ namespace Segra.Backend.Recorder
                 await StorageService.EnsureStorageBelowLimit();
                 await StorageService.DeleteExpiredContent();
 
-                // If the recording is not a replay buffer recording, AI is enabled and auto generate highlights is enabled -> analyze the video!
-                if (Settings.Instance.EnableAi && Settings.Instance.AutoGenerateHighlights && sessionContentId != null && session!.Bookmarks.Any(b => b.Type.IncludeInHighlight()))
-                {
-                    _ = AiService.CreateHighlight(sessionContentId);
-                }
+                MatchSplitService.CreateHighlights(savedSessions);
             }
             finally
             {
+                FinishingSession = null;
                 _finishLock.Release();
             }
         }
@@ -2820,6 +2852,9 @@ namespace Segra.Backend.Recorder
                     AppState.Instance.Recording.IsUsingGameHook = true;
                     AppState.Instance.Recording.IsUsingWindowCapture = false;
                     _ = MessageService.SendStateToFrontend("Updated game hook");
+#if WINDOWS
+                    UpdateBoundsForLateHook();
+#endif
                 }
             }
             catch (Exception ex)
@@ -3294,6 +3329,25 @@ namespace Segra.Backend.Recorder
 
         private static void ApplyCaptureBounds(SceneItem? item) =>
             item?.SetBounds(_captureBoundsType, _currentBaseWidth, _currentBaseHeight).SetPosition(0, 0);
+
+#if WINDOWS
+        // The canvas can't be resized while recording, so a 4:3 hook on a 16:9 canvas is stretched by its bounds instead
+        private static void UpdateBoundsForLateHook()
+        {
+            if (!Settings.Instance.Stretch4By3 || _currentBaseHeight == 0
+                || Math.Abs((double)_currentBaseWidth / _currentBaseHeight - 16.0 / 9.0) > 0.1
+                || CapturedWindowWidth is not uint width || CapturedWindowHeight is not uint height || height == 0)
+                return;
+
+            var boundsType = Math.Abs((double)width / height - 4.0 / 3.0) < 0.1 ? ObsBoundsType.Stretch : ObsBoundsType.ScaleInner;
+            if (boundsType == _captureBoundsType)
+                return;
+
+            _captureBoundsType = boundsType;
+            ApplyCaptureBounds(_gameCaptureItem);
+            Log.Information($"Game hooked at {width}x{height} while recording, capture bounds set to {boundsType}");
+        }
+#endif
 
 #if WINDOWS
         private static void AddGameCapture(string windowSpec, bool withHookTimeout)
@@ -4110,6 +4164,36 @@ namespace Segra.Backend.Recorder
         }
 
         /// <summary>
+        /// Continues the session recording in a new file from the next keyframe. Returns false when the
+        /// recording can't be split, e.g. while it is stopping.
+        /// </summary>
+        internal static bool SplitRecordingFile()
+        {
+            if (!_recorderLock.Wait(0))
+                return false;
+            try
+            {
+                return _canSplitRecording && _output != null && _output.SplitFile();
+            }
+            finally
+            {
+                _recorderLock.Release();
+            }
+        }
+
+        private static void OnRecordingFileChanged(nint calldata)
+        {
+            string? nextFile = Calldata.GetString(calldata, "next_file");
+            var recording = AppState.Instance.Recording;
+            if (string.IsNullOrEmpty(nextFile) || recording?.FilePath == null)
+                return;
+
+            recording.AddSplitFile(nextFile, DateTime.Now - recording.StartTime);
+            Log.Information($"Recording continues in {nextFile}");
+            MatchSplitService.SaveFinishedFile(recording, _activeEffectiveSettings?.DiscardSessionsWithoutBookmarks ?? Settings.Instance.DiscardSessionsWithoutBookmarks);
+        }
+
+        /// <summary>
         /// Clears output references. Outputs are manually disposed since AutoDispose is false;
         /// disposing an Output/ReplayBuffer also disconnects its Stopped/Saved subscriptions.
         /// </summary>
@@ -4123,6 +4207,9 @@ namespace Segra.Backend.Recorder
             lock (_replaySaveLock)
                 _previousSaveIndeterminate = false;
 
+            _canSplitRecording = false;
+            try { _fileChangedConnection?.Dispose(); } catch (Exception ex) { Log.Warning($"Error disconnecting file split signal: {ex.Message}"); }
+            _fileChangedConnection = null;
             try { _output?.Dispose(); } catch (Exception ex) { Log.Warning($"Error disposing output: {ex.Message}"); }
             _output = null;
 

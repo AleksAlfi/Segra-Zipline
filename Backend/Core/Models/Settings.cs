@@ -105,7 +105,7 @@ namespace Segra.Backend.Core.Models
         private bool _showGameBackground = true;
         private bool _showAudioWaveformInTimeline = true;
         private bool _showBookmarksInFullscreen = true;
-        private bool _showVideoNavigation = true;
+        private bool _showVideoNavigation = false;
         private bool _showLiveSessionCard = true;
         private bool _enableSeparateAudioTracks = false;
         private AudioOutputMode _audioOutputMode = AudioOutputMode.All;
@@ -1076,6 +1076,9 @@ namespace Segra.Backend.Core.Models
             }
         }
 
+        [JsonPropertyName("splitSessionsIntoMatches")]
+        public bool SplitSessionsIntoMatches { get; set; } = false;
+
         [JsonPropertyName("selectedOBSVersion")]
         public string? SelectedOBSVersion
         {
@@ -1290,6 +1293,8 @@ namespace Segra.Backend.Core.Models
     internal class Recording
     {
         private readonly object _bookmarksLock = new();
+        private readonly object _matchesLock = new();
+        private readonly List<GameMatch> _matches = [];
 
         [JsonPropertyName("startTime")]
         public DateTime StartTime { get; set; }
@@ -1339,6 +1344,10 @@ namespace Segra.Backend.Core.Models
         [JsonPropertyName("startSettings")]
         public JsonObject? StartSettings { get; set; }
 
+        // The Split Sessions Into Matches setting when the recording started
+        [JsonIgnore]
+        public bool SplitIntoMatches { get; set; }
+
         // Webcam layout at start, with the session's webcam file when there is one
         [JsonIgnore]
         public WebcamLayer? Webcam { get; set; }
@@ -1361,6 +1370,64 @@ namespace Segra.Backend.Core.Models
             lock (_bookmarksLock)
             {
                 return [.. Bookmarks];
+            }
+        }
+
+        public void AddMatch(GameMatch match)
+        {
+            lock (_matchesLock)
+            {
+                _matches.Add(match);
+            }
+        }
+
+        public void UpdateMatch(GameMatch match, Action<GameMatch> update)
+        {
+            lock (_matchesLock)
+            {
+                update(match);
+            }
+        }
+
+        public List<GameMatch> GetMatches()
+        {
+            lock (_matchesLock)
+            {
+                return _matches.Select(m => m.Clone()).ToList();
+            }
+        }
+
+        private readonly object _filesLock = new();
+        // Files the recording continued in after a split, with when each one started
+        private readonly List<(string Path, TimeSpan Start)> _splitFiles = [];
+
+        public void AddSplitFile(string path, TimeSpan start)
+        {
+            lock (_filesLock)
+            {
+                _splitFiles.Add((Segra.Backend.Shared.PathUtils.Normalize(path), start));
+            }
+        }
+
+        // Every file of the recording in order, starting with FilePath, with when each one started
+        public List<(string Path, TimeSpan Start)> GetFiles()
+        {
+            lock (_filesLock)
+            {
+                return [(FilePath!, TimeSpan.Zero), .. _splitFiles];
+            }
+        }
+
+        // The file being written now and where it starts in the recording
+        [JsonIgnore]
+        public (string? Path, TimeSpan Start) CurrentFile
+        {
+            get
+            {
+                lock (_filesLock)
+                {
+                    return _splitFiles.Count > 0 ? _splitFiles[^1] : (FilePath, TimeSpan.Zero);
+                }
             }
         }
 
@@ -1404,6 +1471,7 @@ namespace Segra.Backend.Core.Models
 
         public string Game { get; set; } = string.Empty;
         public List<Bookmark> Bookmarks { get; set; } = new List<Bookmark>();
+        public List<GameMatch>? Matches { get; set; }
 
         public void AddBookmark(Bookmark bookmark)
         {

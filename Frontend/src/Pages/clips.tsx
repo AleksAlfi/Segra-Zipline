@@ -10,7 +10,7 @@ export default function Clips() {
     Object.entries(clippingProgress).filter(([, p]) => p.outputType !== 'Session'),
   );
 
-  // Pre-render the progress card element
+  // Pre-render the progress card element; the sidebar shows each clip's progress
   const progressCardElement =
     Object.keys(clipProgress).length > 0 ? (
       <ContentCard key="clipping-progress" type="Clip" isLoading />

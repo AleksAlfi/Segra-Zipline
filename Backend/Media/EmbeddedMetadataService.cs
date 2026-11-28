@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Segra.Backend.App;
 using Segra.Backend.Core.Models;
 using Segra.Backend.Shared;
@@ -14,7 +15,7 @@ namespace Segra.Backend.Media
     /// can restore it, plus bookmarks as chapters for editors and players. Usually only the index (moov)
     /// is rewritten; videos that keep their index in front for streaming get copied when it outgrows its space.
     /// </summary>
-    internal static class EmbeddedMetadataService
+    internal static partial class EmbeddedMetadataService
     {
         private static readonly byte[] SegraBoxId = "SEGRA-METADATA\0\u0001"u8.ToArray();
         private static readonly byte[] ChapterDataMagic = "SEGRACHP"u8.ToArray();
@@ -88,6 +89,7 @@ namespace Segra.Backend.Media
                 AudioTrackTypes = content.AudioTrackTypes,
                 Compressed = content.Compressed,
                 Bookmarks = content.Bookmarks?.OrderBy(b => b.Time).ToList() ?? [],
+                Matches = content.Matches is { Count: > 0 } ? content.Matches : null,
             };
 
             using var work = BackgroundWork.Begin();
@@ -638,14 +640,33 @@ namespace Segra.Backend.Media
 
         private static byte[] Serialize(Box box)
         {
-            byte[] payload = box.Children != null
-                ? box.Children.SelectMany(Serialize).ToArray()
-                : box.Payload!;
-            byte[] data = new byte[8 + payload.Length];
-            BinaryPrimitives.WriteUInt32BigEndian(data, (uint)data.Length);
-            Encoding.Latin1.GetBytes(box.Type, data.AsSpan(4, 4));
-            payload.CopyTo(data, 8);
+            byte[] data = new byte[SerializedSize(box)];
+            WriteBox(box, data);
             return data;
+        }
+
+        private static int SerializedSize(Box box) =>
+            8 + (box.Children?.Sum(SerializedSize) ?? box.Payload!.Length);
+
+        private static int WriteBox(Box box, Span<byte> target)
+        {
+            int size = 8;
+            if (box.Children != null)
+            {
+                foreach (var child in box.Children)
+                {
+                    size += WriteBox(child, target[size..]);
+                }
+            }
+            else
+            {
+                byte[] payload = box.Payload!;
+                payload.CopyTo(target[size..]);
+                size += payload.Length;
+            }
+            BinaryPrimitives.WriteUInt32BigEndian(target, (uint)size);
+            Encoding.Latin1.GetBytes(box.Type, target.Slice(4, 4));
+            return size;
         }
 
         private static string? FindSegraJson(List<Box> moov)
@@ -834,5 +855,8 @@ namespace Segra.Backend.Media
         public List<string>? AudioTrackTypes { get; init; }
         public bool Compressed { get; init; }
         public List<Bookmark> Bookmarks { get; init; } = [];
+        // Left out when empty so metadata written before matches existed stays identical
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<GameMatch>? Matches { get; init; }
     }
 }

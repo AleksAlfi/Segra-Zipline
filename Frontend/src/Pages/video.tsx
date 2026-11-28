@@ -11,18 +11,13 @@ import { useSegments } from '../Context/SegmentsContext';
 import { useUploads } from '../Context/UploadContext';
 import { useModal } from '../Context/ModalContext';
 import UploadModal from '../Components/UploadModal';
-import type { LucideIcon, LucideProps } from 'lucide-react';
-import { Icon } from 'lucide-react';
-import { crosshair2Dot, soccerBall } from '@lucide/lab';
 import {
   Trash2,
+  FolderOpen,
   Settings,
   SquarePlus,
-  Bookmark as BookmarkIcon,
   BookmarkPlus,
   Clapperboard,
-  HeartHandshake,
-  Swords,
   Pause,
   Play,
   RotateCcw,
@@ -53,14 +48,9 @@ import { useDeleteConfirmation } from '../Hooks/useDeleteConfirmation';
 import HevcExtensionWarning from '../Components/HevcExtensionWarning';
 import WebcamOverlay from '../Components/WebcamOverlay';
 import WebcamToggle from '../Components/WebcamToggle';
-
-const Crosshair2Dot = React.forwardRef<SVGSVGElement, LucideProps>((props, ref) => (
-  <Icon {...props} ref={ref} iconNode={crosshair2Dot} />
-)) as LucideIcon;
-
-const SoccerBall = React.forwardRef<SVGSVGElement, LucideProps>((props, ref) => (
-  <Icon {...props} ref={ref} iconNode={soccerBall} />
-)) as LucideIcon;
+import MatchTooltip from '../Components/MatchTooltip';
+import { formatMatchStat, getMatchImage, matchResultTextClass } from '../Utils/MatchUtils';
+import { getIconMapping } from '../Utils/BookmarkIcons';
 
 // Converts time string in format "HH:MM:SS.mmm" to seconds
 const timeStringToSeconds = (timeStr: string): number => {
@@ -113,25 +103,6 @@ const formatPlaybackRateLabel = (rate: number) => `${rate}x`;
 const PLAYER_BUTTON_CLASS =
   'flex items-center justify-center p-1.5 rounded-full text-white/90 cursor-pointer transition-colors hover:text-white hover:bg-white/15 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent';
 
-const DEFAULT_ICON_MAPPING: Record<BookmarkType, LucideIcon> = {
-  Manual: BookmarkIcon,
-  Kill: Crosshair2Dot,
-  Goal: SoccerBall,
-  Assist: HeartHandshake,
-  Death: Skull,
-};
-
-const GAME_ICON_OVERRIDES: Record<number, Partial<Record<BookmarkType, LucideIcon>>> = {
-  115: { Kill: Swords }, // League of Legends
-};
-
-function getIconMapping(igdbId?: number): Record<BookmarkType, LucideIcon> {
-  if (igdbId && GAME_ICON_OVERRIDES[igdbId]) {
-    return { ...DEFAULT_ICON_MAPPING, ...GAME_ICON_OVERRIDES[igdbId] };
-  }
-  return DEFAULT_ICON_MAPPING;
-}
-
 function TopInfoBar({ video }: { video: Content }) {
   const { setSelectedVideo } = useSelectedVideo();
 
@@ -166,21 +137,19 @@ function TopInfoBar({ video }: { video: Content }) {
       </Button>
       <div className="flex items-center gap-2 overflow-hidden">
         <span className="whitespace-nowrap">
-          Created: {createdDateStr}
+          {createdDateStr}
           {createdTimeStr ? ` ${createdTimeStr}` : ''}
         </span>
         <span>•</span>
-        <span className="whitespace-nowrap">Size: {video.fileSize}</span>
+        <span className="whitespace-nowrap">{video.fileSize}</span>
         <span>•</span>
-        <span className="flex items-center gap-1 min-w-0">
-          <span className="whitespace-nowrap">Location:</span>
-          <a
-            className="text-gray-300 cursor-pointer hover:underline hover:text-gray-200 truncate"
-            onClick={() => openFileLocation(video.filePath)}
-          >
-            {video.filePath}
-          </a>
-        </span>
+        <a
+          className="flex items-center gap-1 min-w-0 text-gray-300 cursor-pointer hover:text-gray-200 group"
+          onClick={() => openFileLocation(video.filePath)}
+        >
+          <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate group-hover:underline">{video.filePath}</span>
+        </a>
       </div>
     </div>
   );
@@ -2065,6 +2034,29 @@ export default function VideoComponent({ video }: { video: Content }) {
     if (videoRef.current) videoRef.current.currentTime = seekTo;
   };
 
+  // Lets the backend keep a split session's original until the player leaves it
+  useEffect(() => {
+    sendMessageToBackend('VideoViewState', { FilePath: video.filePath, Open: true });
+    return () => sendMessageToBackend('VideoViewState', { FilePath: video.filePath, Open: false });
+  }, [video.filePath]);
+
+  const matchRanges = useMemo(() => {
+    const ranges = (video.matches ?? [])
+      .map((match) => ({
+        match,
+        start: Math.max(0, timeStringToSeconds(match.startTime)),
+        end: Math.min(duration, timeStringToSeconds(match.endTime)),
+      }))
+      .filter((range) => range.end > range.start);
+    // A single match already shows on the video's card
+    return ranges.length > 1 ? ranges : [];
+  }, [video.matches, duration]);
+
+  const seekToTime = (time: number) => {
+    setCurrentTime(time);
+    if (videoRef.current) videoRef.current.currentTime = time;
+  };
+
   // Kept in a ref so the keyboard handler always sees the current bookmarks and filter
   const jumpToAdjacentBookmarkRef = useRef<(direction: 1 | -1) => void>(() => {});
   useLayoutEffect(() => {
@@ -2571,7 +2563,7 @@ export default function VideoComponent({ video }: { video: Content }) {
                         exit={{ opacity: 0, scale: 0.5 }}
                         transition={{ duration: 0.1 }}
                         className="tooltip absolute bottom-0 transform -translate-x-1/2 cursor-pointer z-10 flex flex-col items-center text-[#25272e]"
-                        data-tip={`${bookmark.type}${bookmark.subtype ? ` - ${bookmark.subtype}` : ''} (${bookmark.time})`}
+                        data-tip={`${bookmark.subtype ? `${bookmark.type} (${bookmark.subtype})` : bookmark.type} at ${formatTime(timeInSeconds)}`}
                         style={{ left: `${leftPos}px` }}
                         onClick={() => seekToBookmark(bookmark)}
                         onContextMenu={(e) => {
@@ -2621,117 +2613,184 @@ export default function VideoComponent({ video }: { video: Content }) {
               })}
             </div>
             <div
-              className="timeline-container bg-base-300 border border-base-400 rounded-lg relative h-[50px] w-full overflow-hidden"
+              className="relative"
               style={{
                 width: `${duration * pixelsPerSecond}px`,
                 minWidth: '100%',
               }}
-              onClick={handleTimelineClick}
-              onMouseDown={(e) => {
-                if (e.button !== 0 || e.target !== e.currentTarget) return;
-                scrubCandidateRef.current = e.clientX;
-              }}
             >
-              {settings.showAudioWaveformInTimeline && (
-                <canvas
-                  ref={waveformCanvasRef}
-                  height={49}
-                  className="absolute top-0 pointer-events-none"
-                  style={{
-                    height: '49px',
-                    opacity: 0.6,
-                  }}
-                />
-              )}
-              {sortedSegments.map((seg) => {
-                const left = seg.startTime * pixelsPerSecond;
-                const width = (seg.endTime - seg.startTime) * pixelsPerSecond;
-                const hidden = seg.fileName !== video.fileName;
-                const audioMenuOpen =
-                  timelineAudioMenu?.segId === seg.id && timelineAudioMenu.visible;
-                const customMix = hasCustomAudioMix(seg.mutedAudioTracks, seg.audioTrackVolumes);
-                return (
-                  <div
-                    key={seg.id}
-                    className={`absolute top-0 left-0 h-full cursor-move ${hidden ? 'hidden' : ''} transition-colors rounded-r-sm rounded-l-sm shadow-md
-                                                bg-primary/20 border border-primary/20`}
-                    style={{ left: `${left}px`, width: `${width}px` }}
-                    onMouseEnter={(e) => segmentHover.enter(seg.id, e)}
-                    onMouseMove={segmentHover.move}
-                    onMouseLeave={segmentHover.leave}
-                    onMouseDown={(e) => {
-                      segmentHover.commit();
-                      handleSegmentMouseDown(e, seg.id);
-                    }}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      handleDeleteSegment(seg.id);
-                    }}
-                  >
-                    <div className="absolute left-0 top-0 h-full w-[3px] bg-accent/80 rounded-l-sm pointer-events-none" />
-                    <div className="absolute right-0 top-0 h-full w-[3px] bg-accent/80 rounded-r-sm pointer-events-none" />
-
-                    {audioTracks.isMultiTrack &&
-                      video.audioTrackNames &&
-                      video.audioTrackNames.length > 1 &&
-                      width >= 36 && (
-                        <button
-                          className={`absolute top-[4px] right-[8px] flex items-center justify-center w-5 h-5 rounded-full z-10 pointer-events-auto cursor-pointer transition-[opacity,color,background-color] bg-black/60 backdrop-blur-sm hover:bg-black/80 ${audioMenuOpen || customMix ? 'text-accent' : 'text-white/80 hover:text-white'} ${hoveredSegmentId === seg.id || audioMenuOpen || customMix ? 'opacity-100' : 'opacity-0'}`}
-                          aria-label="Segment audio"
-                          onMouseDown={(e) => e.stopPropagation()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (timelineAudioMenu?.segId === seg.id && timelineAudioMenu.visible) {
-                              setTimelineAudioMenu((prev) =>
-                                prev ? { ...prev, visible: false } : null,
-                              );
-                              return;
-                            }
-                            const rect = e.currentTarget.getBoundingClientRect();
-                            const trackCount = video.audioTrackNames?.length ?? 0;
-                            const estimatedHeight = 24 + trackCount * 32;
-                            const fitsBelow =
-                              rect.bottom + 4 + estimatedHeight <= window.innerHeight;
-                            const top = fitsBelow
-                              ? rect.bottom + 4
-                              : Math.max(8, rect.top - 4 - estimatedHeight);
-                            const next = {
-                              segId: seg.id,
-                              x: rect.left,
-                              y: top,
-                              flipUp: !fitsBelow,
-                              visible: false,
-                            };
-                            setTimelineAudioMenu(next);
-                            requestAnimationFrame(() =>
-                              setTimelineAudioMenu((prev) =>
-                                prev ? { ...prev, visible: true } : null,
-                              ),
-                            );
-                          }}
-                        >
-                          <Headphones className="w-3 h-3" />
-                        </button>
-                      )}
-
-                    <div
-                      className="absolute top-0 -left-[7px] z-20 w-[14px] h-full bg-transparent cursor-col-resize pointer-events-auto"
-                      onMouseDown={(e) => handleResizeMouseDown(e, seg.id, 'start')}
-                      aria-label="Resize segment start"
-                    />
-                    <div
-                      className="absolute top-0 -right-[7px] z-20 w-[14px] h-full bg-transparent cursor-col-resize pointer-events-auto"
-                      onMouseDown={(e) => handleResizeMouseDown(e, seg.id, 'end')}
-                      aria-label="Resize segment end"
-                    />
-                  </div>
-                );
-              })}
               <div
-                className="absolute top-0 left-0 z-10 w-1 h-full -translate-x-1/2 rounded-sm shadow cursor-pointer marker bg-accent"
-                style={{ left: `${currentTime * pixelsPerSecond}px` }}
-                onMouseDown={handleMarkerDragStart}
-              />
+                className="timeline-container bg-base-300 border border-base-400 rounded-lg relative h-[50px] w-full overflow-hidden"
+                onClick={handleTimelineClick}
+                onMouseDown={(e) => {
+                  if (e.button !== 0 || e.target !== e.currentTarget) return;
+                  scrubCandidateRef.current = e.clientX;
+                }}
+              >
+                {settings.showAudioWaveformInTimeline && (
+                  <canvas
+                    ref={waveformCanvasRef}
+                    height={49}
+                    className="absolute top-0 pointer-events-none"
+                    style={{
+                      height: '49px',
+                      opacity: 0.6,
+                    }}
+                  />
+                )}
+                {sortedSegments.map((seg) => {
+                  const left = seg.startTime * pixelsPerSecond;
+                  const width = (seg.endTime - seg.startTime) * pixelsPerSecond;
+                  const hidden = seg.fileName !== video.fileName;
+                  const audioMenuOpen =
+                    timelineAudioMenu?.segId === seg.id && timelineAudioMenu.visible;
+                  const customMix = hasCustomAudioMix(seg.mutedAudioTracks, seg.audioTrackVolumes);
+                  return (
+                    <div
+                      key={seg.id}
+                      className={`absolute top-0 left-0 h-full cursor-move ${hidden ? 'hidden' : ''} transition-colors rounded-r-sm rounded-l-sm shadow-md
+                                                bg-primary/20 border border-primary/20`}
+                      style={{ left: `${left}px`, width: `${width}px` }}
+                      onMouseEnter={(e) => segmentHover.enter(seg.id, e)}
+                      onMouseMove={segmentHover.move}
+                      onMouseLeave={segmentHover.leave}
+                      onMouseDown={(e) => {
+                        segmentHover.commit();
+                        handleSegmentMouseDown(e, seg.id);
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        handleDeleteSegment(seg.id);
+                      }}
+                    >
+                      <div className="absolute left-0 top-0 h-full w-[3px] bg-accent/80 rounded-l-sm pointer-events-none" />
+                      <div className="absolute right-0 top-0 h-full w-[3px] bg-accent/80 rounded-r-sm pointer-events-none" />
+
+                      {audioTracks.isMultiTrack &&
+                        video.audioTrackNames &&
+                        video.audioTrackNames.length > 1 &&
+                        width >= 36 && (
+                          <button
+                            className={`absolute top-[4px] right-[8px] flex items-center justify-center w-5 h-5 rounded-full z-10 pointer-events-auto cursor-pointer transition-[opacity,color,background-color] bg-black/60 backdrop-blur-sm hover:bg-black/80 ${audioMenuOpen || customMix ? 'text-accent' : 'text-white/80 hover:text-white'} ${hoveredSegmentId === seg.id || audioMenuOpen || customMix ? 'opacity-100' : 'opacity-0'}`}
+                            aria-label="Segment audio"
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (
+                                timelineAudioMenu?.segId === seg.id &&
+                                timelineAudioMenu.visible
+                              ) {
+                                setTimelineAudioMenu((prev) =>
+                                  prev ? { ...prev, visible: false } : null,
+                                );
+                                return;
+                              }
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const trackCount = video.audioTrackNames?.length ?? 0;
+                              const estimatedHeight = 24 + trackCount * 32;
+                              const fitsBelow =
+                                rect.bottom + 4 + estimatedHeight <= window.innerHeight;
+                              const top = fitsBelow
+                                ? rect.bottom + 4
+                                : Math.max(8, rect.top - 4 - estimatedHeight);
+                              const next = {
+                                segId: seg.id,
+                                x: rect.left,
+                                y: top,
+                                flipUp: !fitsBelow,
+                                visible: false,
+                              };
+                              setTimelineAudioMenu(next);
+                              requestAnimationFrame(() =>
+                                setTimelineAudioMenu((prev) =>
+                                  prev ? { ...prev, visible: true } : null,
+                                ),
+                              );
+                            }}
+                          >
+                            <Headphones className="w-3 h-3" />
+                          </button>
+                        )}
+
+                      <div
+                        className="absolute top-0 -left-[7px] z-20 w-[14px] h-full bg-transparent cursor-col-resize pointer-events-auto"
+                        onMouseDown={(e) => handleResizeMouseDown(e, seg.id, 'start')}
+                        aria-label="Resize segment start"
+                      />
+                      <div
+                        className="absolute top-0 -right-[7px] z-20 w-[14px] h-full bg-transparent cursor-col-resize pointer-events-auto"
+                        onMouseDown={(e) => handleResizeMouseDown(e, seg.id, 'end')}
+                        aria-label="Resize segment end"
+                      />
+                    </div>
+                  );
+                })}
+                <div
+                  className="absolute top-0 left-0 z-10 w-1 h-full -translate-x-1/2 rounded-sm shadow cursor-pointer marker bg-accent"
+                  style={{ left: `${currentTime * pixelsPerSecond}px` }}
+                  onMouseDown={handleMarkerDragStart}
+                />
+              </div>
+              {/* Drawn over the timeline from its outer edges, so the outlines sit on its border at any display scale */}
+              {bookmarksReady && matchRanges.length > 0 && (
+                <div className="absolute inset-0 pointer-events-none">
+                  {matchRanges.map(({ match, start, end }, index) => {
+                    const width = (end - start) * pixelsPerSecond;
+                    const tone =
+                      match.result === 'Win'
+                        ? 'bg-success/[0.03] border-success/60'
+                        : match.result === 'Loss'
+                          ? 'bg-error/[0.03] border-error/60'
+                          : 'bg-white/[0.02] border-white/25';
+                    const score = formatMatchStat(match);
+                    // Without a result the match is named by its position instead
+                    const lead = match.result
+                      ? score
+                      : [`Match ${index + 1}`, score].filter(Boolean).join(' ');
+                    const matchImage = getMatchImage(video.igdbId, match);
+                    return (
+                      <div
+                        key={`match-${index}`}
+                        className={`absolute top-0 h-full border rounded-md pointer-events-none ${tone}`}
+                        style={{ left: `${start * pixelsPerSecond}px`, width: `${width}px` }}
+                      >
+                        {width >= 40 && (
+                          <MatchTooltip
+                            match={match}
+                            image={matchImage}
+                            className={`absolute top-1 left-1 flex items-center gap-1.5 h-5 max-w-[calc(100%-8px)] ${matchImage ? 'pl-0.5' : 'pl-1.5'} pr-1.5 rounded-sm bg-base-300/85 text-[10px] leading-none text-white/85 cursor-pointer pointer-events-auto hover:text-white`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              seekToTime(start);
+                            }}
+                          >
+                            {matchImage && (
+                              <img
+                                src={matchImage.src}
+                                alt=""
+                                className={`h-4 ${matchImage.square ? 'w-4' : 'w-7'} shrink-0 rounded-[2px] object-cover`}
+                                draggable={false}
+                              />
+                            )}
+                            <span className="truncate">
+                              {match.result && (
+                                <span
+                                  className={`font-semibold ${matchResultTextClass[match.result]}`}
+                                >
+                                  {match.result}
+                                </span>
+                              )}
+                              {lead && (
+                                <span className={match.result ? 'ml-1.5' : undefined}>{lead}</span>
+                              )}
+                            </span>
+                          </MatchTooltip>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
           {timelineAudioMenu &&
@@ -2784,7 +2843,7 @@ export default function VideoComponent({ video }: { video: Content }) {
                 </div>
               );
             })()}
-          <div className="flex items-center justify-between gap-4 py-1 shrink-0">
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-1 shrink-0">
             <div className="flex items-center gap-3">
               <div className="flex items-center border rounded-lg join bg-base-300 border-base-400">
                 {hasPlaylist && (
@@ -2800,20 +2859,21 @@ export default function VideoComponent({ video }: { video: Content }) {
                 <button
                   onClick={() => skipTime(-5)}
                   className="h-10 text-gray-300 btn btn-sm btn-secondary hover:text-accent join-item active:translate-none!"
+                  aria-label="Back 5 seconds"
                 >
                   <RotateCcw className="w-5 h-5" />
                 </button>
                 <button
                   onClick={handlePlayPause}
                   className="h-10 text-gray-300 btn btn-sm btn-secondary hover:text-accent join-item active:translate-none!"
-                  data-tip={isPlaying ? 'Pause' : 'Play'}
+                  aria-label={isPlaying ? 'Pause' : 'Play'}
                 >
                   {isPlaying ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5" />}
                 </button>
                 <button
                   onClick={() => skipTime(5)}
                   className="h-10 text-gray-300 btn btn-sm btn-secondary hover:text-accent join-item active:translate-none!"
-                  data-tip="Forward 5s"
+                  aria-label="Forward 5 seconds"
                 >
                   <RotateCw className="w-5 h-5" />
                 </button>
@@ -2877,7 +2937,7 @@ export default function VideoComponent({ video }: { video: Content }) {
               {video.type === 'Buffer' && copyButtons}
             </div>
 
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-3 ml-auto">
               {(video.type === 'Session' || video.type === 'Buffer') && (
                 <>
                   {availableBookmarkTypes.length > 0 && (
@@ -2887,6 +2947,8 @@ export default function VideoComponent({ video }: { video: Content }) {
                           key={type}
                           onClick={() => toggleBookmarkType(type)}
                           className={`btn btn-sm h-full btn-secondary border-none transition-colors join-item px-2 ${selectedBookmarkTypes.has(type) ? 'text-accent' : 'text-gray-300'}`}
+                          aria-label={`${type} bookmarks`}
+                          aria-pressed={selectedBookmarkTypes.has(type)}
                         >
                           {React.createElement(getIconMapping(video.igdbId)[type] || Skull, {
                             className: 'w-5 h-5',
@@ -2916,7 +2978,7 @@ export default function VideoComponent({ video }: { video: Content }) {
                 >
                   <Minus className="w-4 h-4" />
                 </button>
-                <span className="text-sm font-medium text-center text-gray-300">
+                <span className="w-9 shrink-0 text-sm font-medium text-center tabular-nums text-gray-300">
                   {zoom < 10 ? zoom.toFixed(1) : Math.round(zoom)}x
                 </span>
                 <button
@@ -2930,102 +2992,105 @@ export default function VideoComponent({ video }: { video: Content }) {
             </div>
           </div>
         </div>
-        <div className="flex flex-col h-full border-l bg-base-300 text-neutral-content w-52 2xl:w-70.25 border-base-400">
-          <div className="flex-1 pt-4 pl-4 pr-0.5 overflow-y-scroll">
-            {segments.map((seg, index) => (
-              <SegmentCard
-                key={seg.id}
-                segment={seg}
-                index={index}
-                moveCard={moveCard}
-                formatTime={formatTime}
-                isHovered={hoveredSegmentId === seg.id}
-                segmentHover={segmentHover}
-                removeSegment={removeSegment}
-                audioTrackNames={video.audioTrackNames}
-                audioTrackTypes={video.audioTrackTypes}
-                onAudioMixChange={(id, mix) =>
-                  updateSegment({ ...segments.find((s) => s.id === id)!, ...mix })
-                }
-              />
-            ))}
-            {clipOutputMode === 'combined' && segments.length > 0 && (
-              <div className="flex items-center justify-center pb-1">
-                <span
-                  className="text-sm font-medium text-gray-300 opacity-50 tabular-nums"
-                  title="Total length of all segments"
-                >
-                  {formatTime(totalSegmentsDuration)}
-                </span>
-              </div>
-            )}
-          </div>
-          <div className="relative flex items-center gap-2 px-4 pt-2 pb-4">
-            <Button
-              variant="primary"
-              size="sm"
-              className="flex-1 h-10 py-0 hover:text-accent transition-[color,background-color,border-color,opacity] duration-300"
-              onClick={handleClearSegments}
-              disabled={segments.length === 0}
-            >
-              <Trash2 className="w-4 h-4" />
-              <span>Clear</span>
-            </Button>
-            <div
-              ref={segmentOptionsRef}
-              className={`dropdown dropdown-top dropdown-end static! ${segmentOptionsOpen ? 'dropdown-open' : ''}`}
-            >
+        {/* Segments only matter where clips can be made */}
+        {showClipTools && (
+          <div className="flex flex-col h-full border-l bg-base-300 text-neutral-content w-52 2xl:w-70.25 border-base-400">
+            <div className="flex-1 pt-4 pl-4 pr-0.5 overflow-y-scroll">
+              {segments.map((seg, index) => (
+                <SegmentCard
+                  key={seg.id}
+                  segment={seg}
+                  index={index}
+                  moveCard={moveCard}
+                  formatTime={formatTime}
+                  isHovered={hoveredSegmentId === seg.id}
+                  segmentHover={segmentHover}
+                  removeSegment={removeSegment}
+                  audioTrackNames={video.audioTrackNames}
+                  audioTrackTypes={video.audioTrackTypes}
+                  onAudioMixChange={(id, mix) =>
+                    updateSegment({ ...segments.find((s) => s.id === id)!, ...mix })
+                  }
+                />
+              ))}
+              {clipOutputMode === 'combined' && segments.length > 0 && (
+                <div className="flex items-center justify-center pb-1">
+                  <span
+                    className="text-sm font-medium text-gray-300 opacity-50 tabular-nums"
+                    title="Total length of all segments"
+                  >
+                    {formatTime(totalSegmentsDuration)}
+                  </span>
+                </div>
+              )}
+            </div>
+            <div className="relative flex items-center gap-2 px-4 pt-2 pb-4">
               <Button
                 variant="primary"
                 size="sm"
-                className="h-10 px-2.5 hover:text-accent"
-                aria-label="Segment options"
-                aria-expanded={segmentOptionsOpen}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  if (segmentOptionsOpen) closeSegmentOptions();
-                  else setSegmentOptionsOpen(true);
-                }}
+                className="flex-1 h-10 py-0 hover:text-accent transition-[color,background-color,border-color,opacity] duration-300"
+                onClick={handleClearSegments}
+                disabled={segments.length === 0}
               >
-                <Settings className="w-4 h-4" />
+                <Trash2 className="w-4 h-4" />
+                <span>Clear</span>
               </Button>
-              <ul
-                tabIndex={0}
-                className="dropdown-content menu bg-base-300 border border-base-400 rounded-lg z-[100] left-4! p-1.5 mb-2 shadow"
+              <div
+                ref={segmentOptionsRef}
+                className={`dropdown dropdown-top dropdown-end static! ${segmentOptionsOpen ? 'dropdown-open' : ''}`}
               >
-                <li>
-                  <label className="flex items-center gap-2 px-2! text-sm text-gray-300 hover:bg-transparent! active:bg-transparent!">
-                    <input
-                      type="checkbox"
-                      name="clipClearSegmentsAfterCreatingClip"
-                      checked={settings.clipClearSegmentsAfterCreatingClip}
-                      onChange={(e) =>
-                        updateSettings({ clipClearSegmentsAfterCreatingClip: e.target.checked })
-                      }
-                      className="checkbox checkbox-sm checkbox-accent"
-                    />
-                    Clear segments after clipping
-                  </label>
-                </li>
-                <li className="menu-title px-2 pt-2 pb-1 text-xs">Clip output</li>
-                {(['combined', 'separate'] as const).map((mode) => (
-                  <li key={mode}>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  className="h-10 px-2.5 hover:text-accent"
+                  aria-label="Segment options"
+                  aria-expanded={segmentOptionsOpen}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    if (segmentOptionsOpen) closeSegmentOptions();
+                    else setSegmentOptionsOpen(true);
+                  }}
+                >
+                  <Settings className="w-4 h-4" />
+                </Button>
+                <ul
+                  tabIndex={0}
+                  className="dropdown-content menu bg-base-300 border border-base-400 rounded-lg z-[100] left-4! p-1.5 mb-2 shadow"
+                >
+                  <li>
                     <label className="flex items-center gap-2 px-2! text-sm text-gray-300 hover:bg-transparent! active:bg-transparent!">
                       <input
-                        type="radio"
-                        name="clipOutputMode"
-                        checked={clipOutputMode === mode}
-                        onChange={() => setClipOutputMode(mode)}
-                        className="radio radio-sm radio-accent"
+                        type="checkbox"
+                        name="clipClearSegmentsAfterCreatingClip"
+                        checked={settings.clipClearSegmentsAfterCreatingClip}
+                        onChange={(e) =>
+                          updateSettings({ clipClearSegmentsAfterCreatingClip: e.target.checked })
+                        }
+                        className="checkbox checkbox-sm checkbox-accent"
                       />
-                      {mode === 'combined' ? 'Combined' : 'Separate'}
+                      Clear segments after clipping
                     </label>
                   </li>
-                ))}
-              </ul>
+                  <li className="menu-title px-2 pt-2 pb-1 text-xs">Clip output</li>
+                  {(['combined', 'separate'] as const).map((mode) => (
+                    <li key={mode}>
+                      <label className="flex items-center gap-2 px-2! text-sm text-gray-300 hover:bg-transparent! active:bg-transparent!">
+                        <input
+                          type="radio"
+                          name="clipOutputMode"
+                          checked={clipOutputMode === mode}
+                          onChange={() => setClipOutputMode(mode)}
+                          className="radio radio-sm radio-accent"
+                        />
+                        {mode === 'combined' ? 'Combined' : 'Separate'}
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+              </div>
             </div>
           </div>
-        </div>
+        )}
       </div>
     </DndProvider>
   );
