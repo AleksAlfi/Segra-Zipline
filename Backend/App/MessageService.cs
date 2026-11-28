@@ -76,12 +76,16 @@ namespace Segra.Backend.App
                 return;
             }
 
-            Log.Information("Websocket message received: " + GeneralUtils.RedactSensitiveInfo(message));
-
             try
             {
                 var jsonDoc = JsonDocument.Parse(message);
                 var root = jsonDoc.RootElement;
+                string? loggedMethod = root.TryGetProperty("Method", out JsonElement loggedMethodElement) && loggedMethodElement.ValueKind == JsonValueKind.String
+                    ? loggedMethodElement.GetString()
+                    : null;
+                // Sent on every player open and close
+                if (loggedMethod != "VideoViewState")
+                    Log.Information("Websocket message received: " + GeneralUtils.RedactSensitiveInfo(message));
 
                 if (root.TryGetProperty("Method", out JsonElement methodElement))
                 {
@@ -128,6 +132,17 @@ namespace Segra.Backend.App
                             root.TryGetProperty("Parameters", out JsonElement clipParameterElement);
                             _ = Task.Run(() => HandleCreateClip(clipParameterElement));
                             break;
+                        case "OpenRecordingSnapshot":
+                            _ = Task.Run(HandleOpenRecordingSnapshot);
+                            break;
+                        case "VideoViewState":
+                            if (root.TryGetProperty("Parameters", out JsonElement videoViewElement) &&
+                                videoViewElement.TryGetProperty("FilePath", out JsonElement videoViewPathElement) &&
+                                videoViewElement.TryGetProperty("Open", out JsonElement videoViewOpenElement))
+                            {
+                                HandleVideoViewState(videoViewPathElement.GetString(), videoViewOpenElement.GetBoolean());
+                            }
+                            break;
                         case "MergeContent":
                             root.TryGetProperty("Parameters", out JsonElement mergeParameterElement);
                             _ = Task.Run(() => HandleMergeContent(mergeParameterElement));
@@ -160,6 +175,9 @@ namespace Segra.Backend.App
                             break;
                         case "RestartApp":
                             _ = Task.Run(() => Program.Restart("requested by the user", minimized: false));
+                            break;
+                        case "GetRunningApps":
+                            _ = Task.Run(SendRunningApps);
                             break;
 #endif
                         case "DeleteContent":
@@ -251,6 +269,14 @@ namespace Segra.Backend.App
                         case "SelectGameExecutable":
                             await HandleSelectGameExecutable();
                             break;
+                        case "SelectRunningGameExecutable":
+                            if (root.TryGetProperty("Parameters", out JsonElement runningExeParams) &&
+                                runningExeParams.TryGetProperty("Path", out JsonElement runningExePath) &&
+                                runningExePath.ValueKind == JsonValueKind.String)
+                            {
+                                await HandleSelectGameExecutable(runningExePath.GetString());
+                            }
+                            break;
                         case "StartRecording":
                             if (AppState.Instance.Recording != null || AppState.Instance.PreRecording != null)
                             {
@@ -263,11 +289,18 @@ namespace Segra.Backend.App
                         case "StopRecording":
                             _ = Task.Run(() => OBSService.StopRecording(userRequested: true));
                             break;
+                        case "RefreshWebcams":
+                            _ = Task.Run(AppState.Instance.UpdateWebcams);
+                            break;
                         case "RefreshStorageStats":
                             StorageService.UpdateRecordingDriveSpaceInState();
                             break;
                         case "NewConnection":
                             Log.Information("NewConnection command received.");
+                            // A reloaded frontend has no open views
+                            lock (_viewCounts)
+                                _viewCounts.Clear();
+                            MatchSplitService.DeletePendingOriginal();
 
                             // Sent over Photino's channel when the socket opens, so it can arrive before the socket is registered
                             await WaitForConnectionAsync(ConnectGraceMs);
@@ -342,6 +375,10 @@ namespace Segra.Backend.App
                             root.TryGetProperty("Parameters", out JsonElement renameContentParameterElement);
                             await ContentService.HandleRenameContent(renameContentParameterElement);
                             Log.Information("RenameContent command received.");
+                            break;
+                        case "SetWebcamLayer":
+                            root.TryGetProperty("Parameters", out JsonElement webcamLayerParameterElement);
+                            _ = Task.Run(() => ContentService.HandleSetWebcamLayer(webcamLayerParameterElement));
                             break;
                         case "ImportFile":
                             root.TryGetProperty("Parameters", out JsonElement importParameterElement);
@@ -708,7 +745,8 @@ namespace Segra.Backend.App
             "recordingMode", "resolution", "frameRate", "rateControl", "bitrate", "minBitrate", "maxBitrate",
             "crfValue", "cqLevel", "encoder", "codec", "stretch4By3", "enableHdr", "replayBufferDuration",
             "replayBufferMaxSize", "inputDevices", "outputDevices", "forceMonoInputSources", "inputNoiseSuppression",
-            "enableSeparateAudioTracks", "audioOutputMode", "gameIntegrations"
+            "enableSeparateAudioTracks", "audioOutputMode", "applicationAudioCaptures", "gameIntegrations",
+            "webcamEnabled", "webcamDeviceId", "discardSessionsWithoutBookmarks", "splitSessionsIntoMatches"
         ];
 
         // Serialized exactly like the Settings message so the frontend can compare values directly
@@ -792,6 +830,26 @@ namespace Segra.Backend.App
             }
         }
 
+#if WINDOWS
+        private static async Task SendRunningApps()
+        {
+            try
+            {
+                var apps = Windows.Display.WindowUtils.GetRunningApps();
+                // Icons for saved apps, so they still show one when not running
+                var savedIcons = Settings.Instance.ApplicationAudioCaptures
+                    .Where(a => !string.IsNullOrEmpty(a.Path))
+                    .DistinctBy(a => a.Exe, StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(a => a.Exe, a => IconUtils.GetExeIconDataUrl(a.Path!), StringComparer.OrdinalIgnoreCase);
+                await SendFrontendMessage("RunningApps", new { apps, savedIcons });
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Failed to list running apps");
+            }
+        }
+#endif
+
         private static async Task HandleCreateAiClip(JsonElement message)
         {
             Log.Information($"{message}");
@@ -823,6 +881,122 @@ namespace Segra.Backend.App
             }
         }
 
+        // The session being recorded as last opened, so clips can be made from it
+        public static Content? LiveContent { get; private set; }
+
+        // Open views per file. Messages are handled concurrently, so a count stays right in any order.
+        private static readonly Dictionary<string, int> _viewCounts = new(StringComparer.OrdinalIgnoreCase);
+        // A snapshot sent to the player that hasn't reported its view yet
+        private static string? _openingFilePath;
+
+        public static bool IsViewing(string filePath)
+        {
+            string key = PathUtils.Normalize(filePath);
+            lock (_viewCounts)
+                return _viewCounts.GetValueOrDefault(key) > 0 || (_openingFilePath != null && string.Equals(_openingFilePath, key, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static void HandleVideoViewState(string? filePath, bool open)
+        {
+            if (string.IsNullOrEmpty(filePath))
+                return;
+            string key = PathUtils.Normalize(filePath);
+            lock (_viewCounts)
+            {
+                if (string.Equals(_openingFilePath, key, StringComparison.OrdinalIgnoreCase))
+                    _openingFilePath = null;
+                int count = _viewCounts.GetValueOrDefault(key) + (open ? 1 : -1);
+                if (count == 0)
+                    _viewCounts.Remove(key);
+                else
+                    _viewCounts[key] = count;
+            }
+            if (!open)
+            {
+                // Waits out a remount of the same view before deleting
+                _ = Task.Delay(2000).ContinueWith(_ => MatchSplitService.DeletePendingOriginal());
+                BackgroundWork.ScheduleMemoryRelease();
+            }
+        }
+
+        // Builds a normal MP4 index for the in-progress Hybrid MP4 session, served without copying the file.
+        // A session that is still being saved is complete on disk and served as is.
+        private static async Task HandleOpenRecordingSnapshot()
+        {
+            var recording = AppState.Instance.Recording ?? OBSService.FinishingSession;
+            bool finished = AppState.Instance.Recording == null;
+            // After a split only the file being written can be watched, with times moved to its start
+            (string? source, TimeSpan fileStart) = recording?.CurrentFile ?? (null, TimeSpan.Zero);
+            if (recording == null || string.IsNullOrEmpty(source) || !File.Exists(source))
+            {
+                await SendFrontendMessage("RecordingSnapshotFailed", new { message = "No session recording is in progress." });
+                return;
+            }
+
+            string waveformDir = FolderNames.GetWaveformsFolderPath(Content.ContentType.Session);
+            if (Directory.Exists(waveformDir))
+            {
+                foreach (var old in Directory.GetFiles(waveformDir, "live-*.peaks.json"))
+                {
+                    try { File.Delete(old); } catch { }
+                }
+            }
+
+            try
+            {
+                long dataLength;
+                TimeSpan duration;
+                if (finished)
+                {
+                    dataLength = new FileInfo(source).Length;
+                    duration = await FFmpegService.GetVideoDuration(source);
+                }
+                else
+                {
+                    var started = DateTime.Now;
+                    var live = await Task.Run(() => LiveMp4.Build(source));
+                    LiveMp4.Current = live;
+                    Log.Information($"Live index built in {(DateTime.Now - started).TotalMilliseconds:F0} ms ({live.Duration}, {live.Header.Length / 1024} KB index)");
+                    dataLength = live.DataLength;
+                    duration = live.Duration;
+                }
+
+                var content = new Content
+                {
+                    Id = $"live-{Guid.NewGuid()}",
+                    Type = Content.ContentType.Session,
+                    Game = recording!.Game,
+                    Bookmarks = recording.GetBookmarks()
+                        .Where(b => b.Time >= fileStart)
+                        .Select(b => new Bookmark { Type = b.Type, Subtype = b.Subtype, Time = b.Time - fileStart })
+                        .ToList(),
+                    Matches = recording.GetMatches().Where(m => m.EndTime > fileStart).Select(m => { var shifted = m.Shifted(-fileStart); shifted.StartTime = shifted.StartTime < TimeSpan.Zero ? TimeSpan.Zero : shifted.StartTime; return shifted; }).ToList() is { Count: > 0 } matches ? matches : null,
+                    FileName = Path.GetFileNameWithoutExtension(source),
+                    FilePath = source,
+                    FileSizeKb = dataLength / 1024,
+                    FileSize = $"{dataLength / 1048576.0:F0} MB",
+                    Duration = duration,
+                    CreatedAt = recording.StartTime + fileStart,
+                    AudioTrackNames = recording.AudioTrackNames,
+                    AudioTrackTypes = recording.AudioTrackTypes,
+                };
+                LiveContent = content;
+                lock (_viewCounts)
+                    _openingFilePath = PathUtils.Normalize(source);
+                await SendFrontendMessage("RecordingSnapshotReady", content);
+
+                // The video page refetches its waveform on WaveformCreated
+                if (Settings.Instance.ShowAudioWaveformInTimeline)
+                    _ = Task.Run(() => ContentService.CreateWaveformFile(source, Content.ContentType.Session, content.Id));
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Failed to open the session being recorded");
+                await SendFrontendMessage("RecordingSnapshotFailed", new { message = "Could not open the recording." });
+                await ShowModal("Could not open the recording", "The session being recorded could not be opened. Check the log for more details.", "error");
+            }
+        }
+
         private static async Task HandleCreateClip(JsonElement message)
         {
             Log.Information($"{message}");
@@ -842,7 +1016,8 @@ namespace Segra.Backend.App
                         double startTime = startTimeElement.GetDouble();
                         double endTime = endTimeElement.GetDouble();
 
-                        Content? content = AppState.Instance.Content.FirstOrDefault(c => c.Id == contentId);
+                        Content? content = AppState.Instance.Content.FirstOrDefault(c => c.Id == contentId)
+                            ?? (LiveContent?.Id == contentId ? LiveContent : null);
 
                         if (content == null)
                         {
@@ -1042,11 +1217,12 @@ namespace Segra.Backend.App
             }
         }
 
-        private static async Task HandleSelectGameExecutable()
+        // Without a path the file picker is shown; with one (a running app) it is used as the pick
+        private static async Task HandleSelectGameExecutable(string? path = null)
         {
             try
             {
-                string? pickedFile = await PlatformServices.Dialogs.PickFileAsync("Select Game Executable", "Executable Files (*.exe)", "exe");
+                string? pickedFile = path ?? await PlatformServices.Dialogs.PickFileAsync("Select Game Executable", "Executable Files (*.exe)", "exe");
 
                 if (pickedFile != null)
                 {

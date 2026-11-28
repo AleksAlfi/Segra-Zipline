@@ -268,6 +268,9 @@ namespace Segra.Backend.App
                         Log.Error(ex, "Failed to initialize app state");
                     }
                 });
+                // Picks up sessions still waiting to have their trimmed start freed
+                SpaceReclaimService.Start();
+
                 if (IsFirstRun)
                 {
                     // Default device selection needs the enumerated devices
@@ -334,7 +337,9 @@ namespace Segra.Backend.App
                 Task.Run(AudioStreamServer.StartAsync);
 #endif
                 Task.Run(StorageService.EnsureStorageBelowLimit);
+                StorageService.StartAutoDeleteTimer();
                 Task.Run(ContentMigrationService.CleanupInterruptedCopiesAsync);
+                Task.Run(ContentMigrationService.CleanupOrphanedWebcamFilesAsync);
 
                 // Check for updates
                 Task.Run(() => UpdateService.UpdateAppIfNecessary(forceCheck: true));
@@ -652,6 +657,7 @@ namespace Segra.Backend.App
                 Log.Information("Active recording detected during shutdown; stopping it before exit.");
                 OBSService.TryStopRecording(TimeSpan.FromSeconds(15));
             }
+            MatchSplitService.DeletePendingOriginal();
 
             // Shutdown OBS if it was initialized
             OBSService.TryShutdown(TimeSpan.FromSeconds(recorderLost ? 5 : 10));
@@ -831,12 +837,23 @@ namespace Segra.Backend.App
             {
                 browserArgs += " --no-proxy-server";
             }
+
+            // Set by the CI UI smoke test, since WebView2 ignores WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS there
+            if (int.TryParse(Environment.GetEnvironmentVariable("SEGRA_DEVTOOLS_PORT"), out int devToolsPort))
+            {
+                browserArgs += $" --remote-debugging-port={devToolsPort}";
+            }
             windowBuilder = windowBuilder.SetBrowserControlInitParameters(browserArgs);
 
             // PhotinoX defaults the WebView2 profile to %LOCALAPPDATA%\PhotinoX; keep using the
             // Photino.NET path so existing logins and localStorage survive the upgrade.
             windowBuilder = windowBuilder.SetUserDataFolder(
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Photino"));
+
+            windowBuilder = windowBuilder
+                .SetBrowserAcceleratorKeysEnabled(Settings.Instance.EnableFrontendDebugShortcuts)
+                .SetGeneralAutofillEnabled(false)
+                .SetReputationCheckingRequired(false);
 #endif
             windowBuilder = windowBuilder
                 .SetUseOsDefaultSize(false)
@@ -924,11 +941,11 @@ namespace Segra.Backend.App
             // OS display scale (e.g. 150% on 4K monitors) and clamp it to the usable screen area
             double displayScale = GetDpiForSystem() / 96.0;
             return new Size(
-                Math.Min((int)(1440 * displayScale), GetSystemMetrics(SM_CXFULLSCREEN)),
-                Math.Min((int)(810 * displayScale), GetSystemMetrics(SM_CYFULLSCREEN)));
+                Math.Min((int)(1360 * displayScale), GetSystemMetrics(SM_CXFULLSCREEN)),
+                Math.Min((int)(765 * displayScale), GetSystemMetrics(SM_CYFULLSCREEN)));
 #else
             // WebKitGTK handles DPI scaling itself; use a sensible default size.
-            return new Size(1440, 810);
+            return new Size(1360, 765);
 #endif
         }
 

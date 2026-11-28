@@ -2,7 +2,10 @@ import { useState, useRef, useEffect } from 'react';
 import { Content } from '../Models/types';
 import { useSettings, useSettingsUpdater } from '../Context/SettingsContext';
 import { useAuth } from '../Hooks/useAuth.tsx';
-import { Upload } from 'lucide-react';
+import { Upload, LogIn } from 'lucide-react';
+import { useSelectedVideo } from '../Context/SelectedVideoContext';
+import { useSelectedMenu } from '../Context/SelectedMenuContext';
+import { requestSettingsSection } from '../Utils/SettingsNavigation';
 import Button from './Button';
 
 interface UploadModalProps {
@@ -15,6 +18,8 @@ export default function UploadModal({ video, onUpload, onClose }: UploadModalPro
   const { clipShowInBrowserAfterUpload } = useSettings();
   const updateSettings = useSettingsUpdater();
   const { isAuthenticated } = useAuth();
+  const { setSelectedVideo } = useSelectedVideo();
+  const { setSelectedMenu } = useSelectedMenu();
   const [title, setTitle] = useState(video.title || '');
   const [titleError, setTitleError] = useState(false);
   const titleInputRef = useRef<HTMLInputElement>(null);
@@ -42,6 +47,14 @@ export default function UploadModal({ video, onUpload, onClose }: UploadModalPro
     onClose();
   };
 
+  // Sign-in lives in Settings, so leave the editor and open the Account section
+  const openSignIn = () => {
+    onClose();
+    requestSettingsSection('account');
+    setSelectedVideo(null);
+    setSelectedMenu('Settings');
+  };
+
   const handleKeyPress = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter') {
       e.preventDefault();
@@ -52,10 +65,18 @@ export default function UploadModal({ video, onUpload, onClose }: UploadModalPro
   return (
     <>
       <div className="bg-base-300">
-        <div className="modal-header">
-          <Button variant="ghost" icon className="absolute right-2 top-1 z-10" onClick={onClose}>
-            ✕
-          </Button>
+        <div className="modal-header pb-2">
+          <div className="flex items-center justify-between gap-4">
+            <h3 className="font-bold text-2xl">Upload to Zipline</h3>
+            <Button variant="ghost" size="sm" icon onClick={onClose} aria-label="Close">
+              ✕
+            </Button>
+          </div>
+          {!isAuthenticated && (
+            <p className="mt-1 text-sm text-gray-400">
+              Connect to your Zipline server to upload clips and share them with a link.
+            </p>
+          )}
         </div>
         <div className="modal-body pt-3">
           <div className="form-control w-full">
@@ -105,11 +126,19 @@ export default function UploadModal({ video, onUpload, onClose }: UploadModalPro
           <Button
             variant="primary"
             className="w-full focus:!outline focus:!outline-1 focus:!outline-white focus:!outline-offset-2"
-            onClick={handleUpload}
-            disabled={!isAuthenticated}
+            onClick={isAuthenticated ? handleUpload : openSignIn}
           >
-            <Upload className="w-5 h-5" />
-            {!isAuthenticated ? 'Connect to Zipline to upload' : 'Upload'}
+            {isAuthenticated ? (
+              <>
+                <Upload className="w-5 h-5" />
+                Upload
+              </>
+            ) : (
+              <>
+                <LogIn className="w-5 h-5" />
+                Connect to Zipline to Upload
+              </>
+            )}
           </Button>
         </div>
       </div>

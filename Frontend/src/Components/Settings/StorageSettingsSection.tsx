@@ -11,6 +11,7 @@ import MigrationFlow from '../MigrationFlow';
 import { useAppState } from '../../Context/AppStateContext';
 import { useContentMigration } from '../../Context/ContentMigrationContext';
 import StorageUsageMeter, { sumExcludedGb } from './StorageUsageMeter';
+import { AutoDeleteClipsToggle, AutoDeleteField } from './AutoDeleteSettings';
 
 const normalizePath = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '');
 
@@ -301,6 +302,12 @@ export default function StorageSettingsSection({
               : 'Older sessions and replay buffers are deleted to stay under the limit.'}
           </div>
         </div>
+
+        <AutoDeleteField
+          settings={settings}
+          content={appState.content}
+          updateSettings={updateSettings}
+        />
       </div>
 
       <div className="mt-4">
@@ -320,6 +327,22 @@ export default function StorageSettingsSection({
         <label className="flex items-center gap-3 cursor-pointer p-3 bg-base-200 rounded-lg border border-base-400">
           <input
             type="checkbox"
+            name="gameSubfolders"
+            checked={settings.gameSubfolders}
+            onChange={(e) => updateSettings({ gameSubfolders: e.target.checked })}
+            className="checkbox checkbox-primary checkbox-sm"
+          />
+          <div>
+            <div className="font-semibold">Save Recordings in Game Folders</div>
+            <div className="text-sm opacity-70 mt-0.5">
+              Puts each recording in a folder named after the game. Changing this moves your
+              existing recordings.
+            </div>
+          </div>
+        </label>
+        <label className="flex items-center gap-3 cursor-pointer p-3 bg-base-200 rounded-lg border border-base-400">
+          <input
+            type="checkbox"
             name="excludeClipsFromStorageLimit"
             checked={settings.excludeClipsFromStorageLimit}
             onChange={(e) => handleExcludeClipsChange(e.target.checked)}
@@ -333,6 +356,11 @@ export default function StorageSettingsSection({
             </div>
           </div>
         </label>
+        <AutoDeleteClipsToggle
+          settings={settings}
+          content={appState.content}
+          updateSettings={updateSettings}
+        />
         <label className="flex items-center gap-3 cursor-pointer p-3 bg-base-200 rounded-lg border border-base-400">
           <input
             type="checkbox"
@@ -345,22 +373,6 @@ export default function StorageSettingsSection({
             <div className="font-semibold">Delete Original After Compression</div>
             <div className="text-sm opacity-70 mt-0.5">
               Removes the full-size video once its compressed copy is saved.
-            </div>
-          </div>
-        </label>
-        <label className="flex items-center gap-3 cursor-pointer p-3 bg-base-200 rounded-lg border border-base-400">
-          <input
-            type="checkbox"
-            name="discardSessionsWithoutBookmarks"
-            checked={settings.discardSessionsWithoutBookmarks}
-            onChange={(e) => updateSettings({ discardSessionsWithoutBookmarks: e.target.checked })}
-            className="checkbox checkbox-primary checkbox-sm"
-          />
-          <div>
-            <div className="font-semibold">Discard Sessions Without Bookmarks</div>
-            <div className="text-sm opacity-70 mt-0.5">
-              Deletes a session recording when it ends unless you added a bookmark with the hotkey.
-              Kills and other automatic bookmarks don&apos;t count.
             </div>
           </div>
         </label>

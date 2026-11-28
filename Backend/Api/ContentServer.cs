@@ -1,4 +1,5 @@
 using Serilog;
+using System.Buffers;
 using System.Net;
 using System.Web;
 using Segra.Backend.Media;
@@ -10,6 +11,7 @@ namespace Segra.Backend.Api
     internal class ContentServer
     {
         internal const string Prefix = "http://localhost:2222/";
+        private const int StreamBufferSize = 262144;
 
         private static readonly HttpListener _httpListener = new();
         private static CancellationTokenSource? _cancellationTokenSource;
@@ -180,7 +182,10 @@ namespace Segra.Backend.Api
                     return;
                 }
 
-                byte[] jpegBytes = await FFmpegService.GenerateThumbnail(input, timeSeconds);
+                // Card-sized frames ask for a width and get card quality; timeline frames stay small
+                byte[] jpegBytes = int.TryParse(query["width"], out int width)
+                    ? await FFmpegService.GenerateThumbnail(input, timeSeconds, Math.Clamp(width, 160, 1920), quality: 6)
+                    : await FFmpegService.GenerateThumbnail(input, timeSeconds);
 
                 if (jpegBytes != null && jpegBytes.Length > 0)
                 {
@@ -226,7 +231,12 @@ namespace Segra.Backend.Api
 
             if (fileName.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase))
             {
-                await StreamVideoFile(fileName, context);
+                // The session being recorded is served through its rebuilt index
+                var live = LiveMp4.Find(fileName);
+                if (live != null && AppState.Instance.Recording?.CurrentFile.Path is string recordingPath && LiveMp4.SamePath(recordingPath, fileName))
+                    await StreamLiveVideo(live, context);
+                else
+                    await StreamVideoFile(fileName, context);
             }
             else if (fileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
             {
@@ -251,7 +261,7 @@ namespace Segra.Backend.Api
             long start = 0;
             long end;
 
-            using (var fs = new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 262144,
+            using (var fs = new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1,
                 FileOptions.Asynchronous | FileOptions.SequentialScan))
             {
                 long fileLength = fs.Length;
@@ -300,20 +310,79 @@ namespace Segra.Backend.Api
                     fs.Seek(start, SeekOrigin.Begin);
                 }
 
-                byte[] buffer = new byte[262144];
-                long bytesRemaining = contentLength;
-
-                while (bytesRemaining > 0)
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(StreamBufferSize);
+                try
                 {
-                    int bytesToRead = (int)Math.Min(buffer.Length, bytesRemaining);
-                    int bytesRead = await fs.ReadAsync(buffer, 0, bytesToRead);
+                    long bytesRemaining = contentLength;
 
-                    if (bytesRead == 0)
-                        break;
+                    while (bytesRemaining > 0)
+                    {
+                        int bytesToRead = (int)Math.Min(StreamBufferSize, bytesRemaining);
+                        int bytesRead = await fs.ReadAsync(buffer, 0, bytesToRead);
 
-                    await response.OutputStream.WriteAsync(buffer, 0, bytesRead);
-                    bytesRemaining -= bytesRead;
+                        if (bytesRead == 0)
+                            break;
+
+                        await response.OutputStream.WriteAsync(buffer, 0, bytesRead);
+                        bytesRemaining -= bytesRead;
+                    }
                 }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
+            }
+        }
+
+        private static async Task StreamLiveVideo(LiveMp4 live, HttpListenerContext context)
+        {
+            var response = context.Response;
+            string rangeHeader = context.Request.Headers["Range"] ?? "";
+            long length = live.Length;
+            long start = 0;
+            long end = length - 1;
+
+            if (rangeHeader.StartsWith("bytes="))
+            {
+                string[] rangeParts = rangeHeader.Substring(6).Split('-');
+                if (rangeParts.Length > 0 && !string.IsNullOrEmpty(rangeParts[0]))
+                    long.TryParse(rangeParts[0], out start);
+                if (rangeParts.Length > 1 && !string.IsNullOrEmpty(rangeParts[1]))
+                    long.TryParse(rangeParts[1], out end);
+            }
+
+            if (start > end || start < 0 || end >= length)
+            {
+                response.StatusCode = (int)HttpStatusCode.RequestedRangeNotSatisfiable;
+                response.AddHeader("Content-Range", $"bytes */{length}");
+                return;
+            }
+
+            response.StatusCode = string.IsNullOrEmpty(rangeHeader) ? (int)HttpStatusCode.OK : (int)HttpStatusCode.PartialContent;
+            response.ContentType = "video/mp4";
+            response.AddHeader("Accept-Ranges", "bytes");
+            response.AddHeader("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges");
+            // Each open builds a new index with a new length, so nothing may be cached
+            response.AddHeader("Cache-Control", "no-store");
+            if (!string.IsNullOrEmpty(rangeHeader))
+                response.AddHeader("Content-Range", $"bytes {start}-{end}/{length}");
+            response.ContentLength64 = end - start + 1;
+
+            using var fs = new FileStream(live.SourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1);
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(StreamBufferSize);
+            try
+            {
+                for (long position = start; position <= end;)
+                {
+                    int read = live.Read(fs, position, buffer, (int)Math.Min(StreamBufferSize, end - position + 1));
+                    if (read == 0) break;
+                    await response.OutputStream.WriteAsync(buffer.AsMemory(0, read));
+                    position += read;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
             }
         }
 
@@ -398,8 +467,10 @@ namespace Segra.Backend.Api
         private static bool IsTrackedContentFile(string canonical)
         {
             return AppState.Instance.Content.Any(c =>
-                !string.IsNullOrEmpty(c.FilePath) &&
-                string.Equals(TryGetFullPath(c.FilePath), canonical, StringComparison.OrdinalIgnoreCase));
+                (!string.IsNullOrEmpty(c.FilePath) &&
+                 string.Equals(TryGetFullPath(c.FilePath), canonical, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrEmpty(c.Webcam?.FilePath) &&
+                 string.Equals(TryGetFullPath(c.Webcam.FilePath), canonical, StringComparison.OrdinalIgnoreCase)));
         }
 
         private static string? TryGetFullPath(string path)

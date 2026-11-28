@@ -4,7 +4,7 @@ import { Settings } from '../Models/types';
 
 // Settings a recording reads when it starts, grouped by the section that edits them
 export const RECORDING_SETTING_GROUPS = {
-  captureMode: ['recordingMode'],
+  captureMode: ['recordingMode', 'discardSessionsWithoutBookmarks', 'splitSessionsIntoMatches'],
   video: [
     'resolution',
     'frameRate',
@@ -21,8 +21,15 @@ export const RECORDING_SETTING_GROUPS = {
     'replayBufferDuration',
     'replayBufferMaxSize',
   ],
-  audio: ['inputDevices', 'outputDevices', 'enableSeparateAudioTracks', 'audioOutputMode'],
+  audio: [
+    'inputDevices',
+    'outputDevices',
+    'enableSeparateAudioTracks',
+    'audioOutputMode',
+    'applicationAudioCaptures',
+  ],
   gameIntegrations: ['gameIntegrations'],
+  webcam: ['webcamEnabled', 'webcamDeviceId'],
 } satisfies Record<string, (keyof Settings)[]>;
 
 const ALL_RECORDING_SETTINGS = Object.values(RECORDING_SETTING_GROUPS).flat();
