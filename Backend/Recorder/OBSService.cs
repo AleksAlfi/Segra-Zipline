@@ -26,6 +26,7 @@ using static Segra.Backend.Shared.GeneralUtils;
 #if WINDOWS
 using System.Runtime.InteropServices;
 using Segra.Backend.Windows.Display;
+using Segra.Backend.Games.SteamTimeline;
 #endif
 
 namespace Segra.Backend.Recorder
@@ -2013,6 +2014,7 @@ namespace Segra.Backend.Recorder
             }
 
             RecordingPreviewService.OnRecordingStarted((uint)eff.FrameRate);
+            LiveThumbnailService.OnRecordingStarted(AppState.Instance.Recording);
 
             PlatformServices.Tray.SetRecording(true);
 
@@ -2037,11 +2039,15 @@ namespace Segra.Backend.Recorder
             _displayMonitorIndex = monitorIndex;
 
 #if WINDOWS
-            // DXGI captures exclusive fullscreen; WGC can't
-            _displaySource = MonitorCapture.FromMonitor(monitorIndex, "display")
-                .SetCaptureMethod(MonitorCaptureMethod.DesktopDuplication);
+            int obsMonitorIndex = ToObsMonitorIndex(monitorIndex);
+            // DXGI captures exclusive fullscreen but only works when OBS's GPU drives the monitor
+            bool useDxgi = IsMonitorOnObsAdapter(obsMonitorIndex);
+            _displaySource = MonitorCapture.FromMonitor(obsMonitorIndex, "display")
+                .SetCaptureMethod(useDxgi ? MonitorCaptureMethod.DesktopDuplication : MonitorCaptureMethod.WindowsGraphicsCapture);
 
-            Log.Information($"Display capture added for monitor {monitorIndex} using DXGI");
+            Log.Information(useDxgi
+                ? $"Display capture added for monitor {monitorIndex} using DXGI"
+                : $"Display capture added for monitor {monitorIndex} using WGC (monitor is on another GPU)");
 #else
             // Linux: on X11 use OBS's xshm screen capture. The PipeWire desktop-portal source is
             // Wayland-oriented and yields black frames on X11, so only use it when actually on Wayland.
@@ -2072,6 +2078,33 @@ namespace Segra.Backend.Recorder
             // Add to scene (display is behind game capture in layer order)
             _displayItem = _mainScene.AddSource(_displaySource);
         }
+
+#if WINDOWS
+        // OBSKit numbers monitors in EnumDisplayMonitors order, which can differ from AppState.Displays
+        private static int ToObsMonitorIndex(int displayIndex)
+        {
+            var displays = AppState.Instance.Displays;
+            if (displays == null || displayIndex < 0 || displayIndex >= displays.Count)
+                return displayIndex;
+
+            string deviceId = displays[displayIndex].DeviceId;
+            var monitor = MonitorCapture.AvailableMonitors
+                .FirstOrDefault(m => string.Equals(m.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase));
+            return monitor?.Index ?? displayIndex;
+        }
+
+        private static bool IsMonitorOnObsAdapter(int obsMonitorIndex)
+        {
+            var monitor = MonitorCapture.AvailableMonitors.FirstOrDefault(m => m.Index == obsMonitorIndex);
+            if (monitor == null) return true;
+
+            // Hybrid laptops also list the iGPU's panel under the dGPU, so compare the GPU that actually drives it.
+            // libobs always runs on adapter 0.
+            long? monitorLuid = DisplayConfigService.GetDisplayAdapterLuid(monitor.DeviceId);
+            long? obsLuid = DisplayConfigService.GetDxgiAdapterLuid(0);
+            return monitorLuid == null || obsLuid == null || monitorLuid == obsLuid;
+        }
+#endif
 
 #if !WINDOWS
         // The portal, not xrandr, decides which screen is shared, so size the canvas from the stream.
@@ -2155,7 +2188,11 @@ namespace Segra.Backend.Recorder
             int monitorIndex = ResolveSelectedMonitorIndex(warnIfNotFound: true);
             if (_displaySource is MonitorCapture monitorCapture)
             {
+#if WINDOWS
+                monitorCapture.SetMonitor(ToObsMonitorIndex(monitorIndex));
+#else
                 monitorCapture.SetMonitor(monitorIndex);
+#endif
                 _displayMonitorIndex = monitorIndex;
                 Log.Information($"Updated live display capture to monitor {monitorIndex}");
             }
@@ -2185,7 +2222,7 @@ namespace Segra.Backend.Recorder
                 _displayFollowsGame = true;
                 if (index == _displayMonitorIndex) return;
 
-                monitorCapture.SetMonitor(index);
+                monitorCapture.SetMonitor(ToObsMonitorIndex(index));
                 _displayMonitorIndex = index;
                 Log.Information($"Display capture switched to monitor {index} (the game's monitor)");
             }
@@ -2209,12 +2246,12 @@ namespace Segra.Backend.Recorder
 
         /// <summary>
         /// Resolves the monitor index to capture from the selected display setting, falling back to the
-        /// first monitor when no display is selected or the selected one can't be found.
+        /// primary monitor when no display is selected or the selected one can't be found.
         /// </summary>
         private static int ResolveSelectedMonitorIndex(bool warnIfNotFound)
         {
             if (Settings.Instance.SelectedDisplay == null)
-                return 0;
+                return PrimaryDisplayIndex();
 
             int? foundIndex = AppState.Instance.Displays
                 .Select((d, i) => new { Display = d, Index = i })
@@ -2226,14 +2263,20 @@ namespace Segra.Backend.Recorder
                 return foundIndex.Value;
 
             if (warnIfNotFound)
-                _ = MessageService.ShowModal("Display recording", "Could not find selected display. Defaulting to first automatically detected display.", "warning");
+                _ = MessageService.ShowModal("Display recording", "Could not find selected display. Defaulting to the primary display.", "warning");
 
-            return 0;
+            return PrimaryDisplayIndex();
+        }
+
+        private static int PrimaryDisplayIndex()
+        {
+            int index = AppState.Instance.Displays?.FindIndex(d => d.IsPrimary) ?? -1;
+            return index >= 0 ? index : 0;
         }
 
         /// <summary>
         /// Resolves the device id of the display that will be captured, mirroring the selection
-        /// AddMonitorCapture makes (the selected display if found, otherwise the first display).
+        /// AddMonitorCapture makes (the selected display if found, otherwise the primary display).
         /// Used to decide whether to record in HDR.
         /// </summary>
 #if WINDOWS
@@ -2250,7 +2293,7 @@ namespace Segra.Backend.Recorder
                     return match.DeviceId;
             }
 
-            return displays[0].DeviceId;
+            return displays[PrimaryDisplayIndex()].DeviceId;
         }
 
         /// <summary>
@@ -2482,6 +2525,10 @@ namespace Segra.Backend.Recorder
 
                     // Check if we should discard the session due to no manual bookmarks
                     bool hasManualBookmarks = session.Bookmarks.Any(b => b.Type == BookmarkType.Manual);
+#if WINDOWS
+                    // A game that closed hands over its timeline markers a few seconds later, they correct the bookmarks
+                    await SteamTimelineService.BeforeSaving(session, wait: !discardSession || hasManualBookmarks);
+#endif
                     if (discardSession && !hasManualBookmarks)
                     {
                         Log.Information("Discarding session recording without manual bookmarks");
@@ -3107,6 +3154,22 @@ namespace Segra.Backend.Recorder
             catch (Exception ex)
             {
                 Log.Warning($"Failed to create application audio capture source for {exe}: {ex.Message}");
+            }
+        }
+
+        // The recording canvas as BGRA, or null when no recording scene is up
+        public static ScreenshotData? TakeCanvasScreenshot()
+        {
+            var scene = _mainScene;
+            if (scene == null || _isStoppingOrStopped) return null;
+            try
+            {
+                using var source = scene.AsSource;
+                return source.TakeScreenshot();
+            }
+            catch
+            {
+                return null;
             }
         }
 

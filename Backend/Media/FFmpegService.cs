@@ -241,6 +241,10 @@ namespace Segra.Backend.Media
         /// </summary>
         public static async Task<string?> DetectVideoCodec(string filePath)
         {
+            // Reading the MP4 index is much faster than starting ffmpeg
+            if ((await Mp4BoxReader.ReadVideoInfoAsync(filePath))?.Codec is { } codec)
+                return codec;
+
             try
             {
                 var processStartInfo = new ProcessStartInfo
@@ -584,7 +588,9 @@ namespace Segra.Backend.Media
 
             try
             {
-                bool isHdr = ExtractIsHdr(await GetMetadata(filePath));
+                // Reading the MP4 index is much faster than starting ffmpeg
+                bool isHdr = (await Mp4BoxReader.ReadVideoInfoAsync(filePath))?.IsHdr
+                             ?? ExtractIsHdr(await GetMetadata(filePath));
                 _hdrCache[cacheKey] = isHdr;
                 return isHdr;
             }
@@ -604,6 +610,10 @@ namespace Segra.Backend.Media
         /// </summary>
         public static async Task<(int Width, int Height, bool IsHdr)?> GetVideoFormat(string filePath)
         {
+            // Reading the MP4 index is much faster than starting ffmpeg
+            if (await Mp4BoxReader.ReadVideoInfoAsync(filePath) is { Width: > 0, Height: > 0, IsHdr: { } isHdr } info)
+                return (info.Width, info.Height, isHdr);
+
             try
             {
                 // Longer than the default timeout, since a sleeping drive can take seconds to spin up
@@ -741,6 +751,10 @@ namespace Segra.Backend.Media
         {
             for (int attempt = 1; attempt <= maxRetries; attempt++)
             {
+                // Reading the MP4 index is much faster than starting ffmpeg
+                if (await Mp4BoxReader.ReadVideoInfoAsync(videoFilePath) is { Duration.Ticks: > 0 } info)
+                    return info.Duration;
+
                 try
                 {
                     string metadata = await GetMetadata(videoFilePath);
@@ -787,6 +801,43 @@ namespace Segra.Backend.Media
                 "pipe:1"
             };
             return await RunAndCaptureOutput(args);
+        }
+
+        private const byte _liveBlackPixelThreshold = 20;
+
+        /// <summary>
+        /// Generates a thumbnail of the recording in progress, or null when the frame is fully black
+        /// </summary>
+        public static async Task<byte[]?> GenerateLiveThumbnail(string inputFilePath, double timeSeconds, int width)
+        {
+            string tempPath = Path.Combine(Path.GetTempPath(), $"segra-live-thumbnail-{Guid.NewGuid():N}.jpg");
+            try
+            {
+                bool isHdr = await IsHdrVideo(inputFilePath);
+                var arguments = new[]
+                {
+                    "-y",
+                    "-ss", timeSeconds.ToString(CultureInfo.InvariantCulture),
+                    "-i", inputFilePath,
+                    "-vf", BuildThumbnailVideoFilter(width, isHdr),
+                    "-qscale:v", "6",
+                    "-frames:v", "1",
+                    tempPath,
+                    "-vf", "scale=32:18,format=gray",
+                    "-frames:v", "1",
+                    "-f", "rawvideo",
+                    "pipe:1"
+                };
+                byte[] gray = await RunAndCaptureOutput(arguments);
+                if (gray.Length == 0 || gray.Max() <= _liveBlackPixelThreshold)
+                    return null;
+
+                return await File.ReadAllBytesAsync(tempPath);
+            }
+            finally
+            {
+                try { File.Delete(tempPath); } catch { }
+            }
         }
 
         // Positions tried in order until a frame that is not black is found (tabbed-out game capture is black).

@@ -566,6 +566,9 @@ namespace Segra.Backend.Core.Models
             }
         }
 
+        [JsonPropertyName("showReleaseNotes")]
+        public bool ShowReleaseNotes { get; set; } = true;
+
         [JsonPropertyName("airplaneMode")]
         public bool AirplaneMode
         {
@@ -956,6 +959,13 @@ namespace Segra.Backend.Core.Models
             get => _showLiveSessionCard;
             set => _showLiveSessionCard = value;
         }
+
+        [JsonPropertyName("discordRichPresence")]
+        public bool DiscordRichPresence { get; set; } = false;
+
+        // Backend-owned: an install from before Discord Rich Presence existed has not been asked about it yet
+        [JsonPropertyName("discordRichPresencePromptPending")]
+        public bool DiscordRichPresencePromptPending { get; set; } = false;
 
         [JsonPropertyName("enableSeparateAudioTracks")]
         public bool EnableSeparateAudioTracks
@@ -1371,6 +1381,16 @@ namespace Segra.Backend.Core.Models
             {
                 return [.. Bookmarks];
             }
+        }
+
+        // Saved replays keep their copies, only added bookmarks reach them
+        public void UpdateBookmarks(Action<List<Bookmark>> update)
+        {
+            lock (_bookmarksLock)
+            {
+                update(Bookmarks);
+            }
+            AppState.Instance.NotifyRecordingUpdated();
         }
 
         public void AddMatch(GameMatch match)

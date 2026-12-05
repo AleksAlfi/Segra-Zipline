@@ -270,6 +270,7 @@ namespace Segra.Backend.App
                 });
                 // Picks up sessions still waiting to have their trimmed start freed
                 SpaceReclaimService.Start();
+                DiscordPresenceService.Refresh();
 
                 if (IsFirstRun)
                 {
@@ -343,6 +344,7 @@ namespace Segra.Backend.App
 
                 // Check for updates
                 Task.Run(() => UpdateService.UpdateAppIfNecessary(forceCheck: true));
+                UpdateService.StartPeriodicUpdateCheck();
 
                 // Minimize to tray when relaunched after an automatic update, or when launched from
                 // startup with the Minimized startup window mode; otherwise open normally.
