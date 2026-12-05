@@ -140,7 +140,11 @@ namespace Segra.Backend.Api
                 return;
             }
 
-            if (string.IsNullOrEmpty(timeParam))
+            if (query["live"] == "1")
+            {
+                await HandleLiveThumbnailRequest(input, response);
+            }
+            else if (string.IsNullOrEmpty(timeParam))
             {
                 response.ContentType = "image/jpeg";
                 response.AddHeader("Cache-Control", "public, max-age=86400");
@@ -207,6 +211,22 @@ namespace Segra.Backend.Api
                     }
                 }
             }
+        }
+
+        // 204 until the backend has captured a frame that is not black
+        private static async Task HandleLiveThumbnailRequest(string input, HttpListenerResponse response)
+        {
+            byte[]? jpegBytes = LiveThumbnailService.Get(input);
+            if (jpegBytes == null)
+            {
+                response.StatusCode = (int)HttpStatusCode.NoContent;
+                return;
+            }
+
+            response.ContentType = "image/jpeg";
+            response.AddHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+            response.ContentLength64 = jpegBytes.Length;
+            await response.OutputStream.WriteAsync(jpegBytes, 0, jpegBytes.Length);
         }
 
         private static async Task HandleContentRequest(HttpListenerContext context)

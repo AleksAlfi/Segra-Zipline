@@ -384,6 +384,7 @@ export interface Settings {
   startupWindowMode: StartupWindowMode; // Window state when launched from startup
   closeButtonAction: CloseButtonAction;
   receiveBetaUpdates: boolean;
+  showReleaseNotes: boolean;
   airplaneMode: boolean; // Hides cloud account/login/upload features and signs the user out
   recordingMode: RecordingMode;
   replayBufferDuration: number; // in seconds
@@ -418,6 +419,8 @@ export interface Settings {
   showVideoNavigation: boolean;
   showClipToolsOnClips: boolean;
   showLiveSessionCard: boolean;
+  discordRichPresence: boolean;
+  discordRichPresencePromptPending: boolean; // backend-owned, mirrored only
   enableSeparateAudioTracks: boolean; // Advanced: per-source audio tracks
   audioOutputMode: AudioOutputMode;
   applicationAudioCaptures: AppAudioCapture[]; // Apps captured as separate app audio
@@ -498,6 +501,7 @@ export const initialSettings: Settings = {
   startupWindowMode: 'Minimized',
   closeButtonAction: 'Minimize',
   receiveBetaUpdates: false,
+  showReleaseNotes: true,
   airplaneMode: false,
   recordingMode: 'Hybrid',
   replayBufferDuration: 30,
@@ -528,6 +532,8 @@ export const initialSettings: Settings = {
   showVideoNavigation: false,
   showClipToolsOnClips: false,
   showLiveSessionCard: true,
+  discordRichPresence: false,
+  discordRichPresencePromptPending: false,
   enableSeparateAudioTracks: false,
   audioOutputMode: 'All',
   applicationAudioCaptures: [],
